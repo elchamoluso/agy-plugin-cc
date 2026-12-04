@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
+import { countPreToolUse } from "../scripts/lib/job-commands.mjs";
 import { COMPANION, FAKE_AGY, fakeLog, scenario, tmpDir, waitFor } from "./helpers.mjs";
 
 const base = tmpDir("agy-review-");
@@ -17,6 +18,7 @@ function environment(turns, extra = {}) {
     AGY_BIN: FAKE_AGY,
     AGY_PLUGIN_DATA: path.join(base, `data-${tag}`),
     AGY_COMPANION_BIN_DIR: path.join(base, `bin-${tag}`),
+    AGY_HOOKS_FILE: path.join(base, `hooks-${tag}.json`),
     FAKE_AGY_LOG: path.join(base, `fake-${tag}.log`),
     FAKE_AGY_SCENARIO: scenario(base, { turns, ...extra })
   };
@@ -111,6 +113,9 @@ test("setup checks agy without spending quota and manages the command link", asy
   assert.match(first.stdout, /- ACP \(agy acp\): OK, protocol 1, resume supported/);
   assert.match(first.stdout, /- Default model \(agy's settings\): Gemini 4 Neon, XHigh/);
   assert.match(first.stdout, /agy-companion: created/);
+  assert.match(first.stdout, /- agy PreToolUse hooks: none/);
+  fs.writeFileSync(env.AGY_HOOKS_FILE, JSON.stringify({ "my-kit": { PreToolUse: [{ matcher: "*", hooks: [{ type: "command", command: "firewall" }] }] } }));
+  assert.match((await companion(["setup"], env)).stdout, /- agy PreToolUse hooks: 1 configured/);
   assert.equal(fakeLog(env.FAKE_AGY_LOG).filter((e) => e.in?.method === "session/new").length, 0);
 
   const link = path.join(env.AGY_COMPANION_BIN_DIR, "agy-companion");
@@ -137,4 +142,12 @@ test("ask without --model leaves the model to agy", async () => {
   const call = fakeLog(env.FAKE_AGY_LOG).find((e) => e.argv?.some((a) => a.startsWith("--print=")));
   assert.equal(call.argv.some((a) => a.startsWith("--model")), false);
   assert.equal((await companion(["ask", "--effort low hola"], env, { cwd: base })).code, 1);
+});
+
+test("PreToolUse hooks are found at the top, under hooks, or under a named group", () => {
+  const entry = [{ matcher: "*", hooks: [] }];
+  assert.equal(countPreToolUse({ PreToolUse: entry }), 1);
+  assert.equal(countPreToolUse({ hooks: { PreToolUse: entry } }), 1);
+  assert.equal(countPreToolUse({ kit: { SessionStart: [], PreToolUse: entry }, other: { PreToolUse: [...entry, ...entry] } }), 3);
+  assert.equal(countPreToolUse(null), 0);
 });

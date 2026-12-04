@@ -790,6 +790,22 @@ async function acpHandshake(agyBinary, timeoutMs = 20_000) {
   }
 }
 
+// agy's hooks.json may keep events at the top, under "hooks", or under named groups
+// ({"my-kit": {"PreToolUse": [...]}}). Counts the PreToolUse entries wherever they are.
+export function countPreToolUse(file) {
+  if (!file || typeof file !== "object") {
+    return 0;
+  }
+  const places = new Set([file, file.hooks, ...Object.values(file)].filter((v) => v && typeof v === "object" && !Array.isArray(v)));
+  let n = 0;
+  for (const place of places) {
+    if (Array.isArray(place.PreToolUse)) {
+      n += place.PreToolUse.length;
+    }
+  }
+  return n;
+}
+
 export async function handleSetup(argv, ctx) {
   const { values } = parse(argv, { "no-link": { type: "boolean" } });
   const lines = ["# agy plugin setup check", ""];
@@ -846,8 +862,7 @@ export async function handleSetup(argv, ctx) {
     }
   }
 
-  const hooks = readJson(path.join(os.homedir(), ".gemini", "config", "hooks.json"));
-  const preToolUse = hooks?.hooks?.PreToolUse?.length ?? hooks?.PreToolUse?.length ?? 0;
+  const preToolUse = countPreToolUse(readJson(process.env.AGY_HOOKS_FILE || path.join(os.homedir(), ".gemini", "config", "hooks.json")));
   lines.push(preToolUse
     ? `- agy PreToolUse hooks: ${preToolUse} configured — a firewall hook can enforce each job's alcance.json (see README)`
     : "- agy PreToolUse hooks: none — the broker's policy is the only check on the edits agy makes without asking");
