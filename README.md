@@ -12,7 +12,7 @@ los otros nueve traen Google Workspace, las skills oficiales de Google y sus ser
 
 | Plugin | Qué trae | Coste siempre-activo |
 |---|---|---|
-| **agy** | `/agy:ask`, `/agy:review`, `/agy:exec` — Gemini vía tu suscripción Antigravity, sin coste por token | ~200 tok |
+| **agy** | `/agy:exec`, `/agy:review`, `/agy:adversarial-review`, `/agy:ask`, `/agy:status`, `/agy:result`, `/agy:usage` y 2 skills — trabajos supervisados por ACP, revisiones y consultas con tu suscripción Antigravity | ~820 tok |
 | **google** | 44 skills de Workspace, `/google:doctor`, `/google:setup`, `/google:mcp` y el catálogo de 66 servidores | ~1,5k tok |
 | **google-workspace-recipes** | 41 plantillas `recipe-*` y 10 playbooks `persona-*` | ~1,5k tok |
 
@@ -50,100 +50,223 @@ de Google que **no** vendorizamos están en [`plugins/google/README.md`](plugins
 
 ## agy
 
-Replica el patrón del plugin oficial [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc)
-adaptado al contrato real de agy: invocaciones one-shot `--print`, resultados en JSON, sin runtime
-persistente. Usa la suscripción Antigravity existente (OAuth) — sin coste por token.
+Puente entre Claude Code y el Antigravity CLI (`agy`) de Google, usando tu suscripción Antigravity
+existente (OAuth, sin coste por token). Combina dos modos:
+
+- **Trabajos delegados y revisiones por ACP** (`/agy:exec`, `/agy:review`, `/agy:adversarial-review`):
+  Claude planifica y supervisa; `agy` ejecuta en segundo plano a través de un broker que habla ACP
+  (*Agent Client Protocol*), responde a lo rutinario con una política fija y escala el resto a Claude.
+- **Consultas puntuales con `--print`** (`/agy:ask`, `/agy:continue`): preguntas de una vez, sin
+  acceso a archivos ni herramientas, con continuidad multi-turno por UUID.
 
 ### Requisitos
 
-- Antigravity CLI instalado (`agy`, normalmente en `~/.local/bin`) y autenticado
-  (correr `agy` una vez interactivo y completar el login de Google).
-- Node ≥ 18. Git para `/agy:review`.
+- Antigravity CLI (`agy`) **1.5.24 o superior** (necesita `agy acp` y `agy usage`), instalado y con
+  la sesión iniciada (ejecutar `agy` una vez en una terminal real para completar el login de Google).
+- Node **20 o superior**.
+- `git` para las revisiones (`/agy:review`, `/agy:adversarial-review`).
 
 ### Instalación
 
+```bash
+claude plugin marketplace add elchamoluso/agy-plugin-cc
+claude plugin install agy@agy-marketplace --scope user
 ```
-/plugin install agy@agy-marketplace
-/agy:setup
-```
 
-Desde un clon local funciona igual: `/plugin marketplace add <ruta-del-clon>`.
+Después, dentro de Claude Code, ejecuta `/agy:setup`.
 
-Para desarrollo iterativo: `claude --plugin-dir <clon>/plugins/agy` + `/reload-plugins`.
-Ojo: la instalación por marketplace COPIA el plugin a la caché de Claude Code; para recoger
-cambios nuevos hay que `/plugin marketplace update agy-marketplace` y reinstalar.
+Con un marketplace de carpeta (un clon local: `claude plugin marketplace add <ruta-del-clon>`),
+Claude Code lee el plugin directamente en su sitio, sin copiarlo: cambiar de rama en el clon cambia
+el plugin instalado, y los cambios se recogen en la sesión siguiente o con `/reload-plugins`.
 
-### Comandos de agy
+`/agy:setup` no gasta cupo: comprueba el binario, valida la sesión con `agy usage`, verifica el
+protocolo ACP con un `initialize` (sin abrir sesión), muestra el modelo por defecto configurado en
+`agy` y cuenta los hooks `PreToolUse` configurados en `agy`. Además crea el comando `agy-companion`
+en `~/.local/bin` (o en `$AGY_COMPANION_BIN_DIR`) sin pisar nunca un archivo ajeno que no haya
+escrito este plugin (`--no-link` para omitirlo). El hook `SessionStart` del plugin lo refresca
+automáticamente si cambia la ruta de instalación.
+
+### Comandos y skills
 
 | Comando | Qué hace |
 |---|---|
-| `/agy:ask <prompt>` | Pregunta one-shot a Gemini. Sin acceso a ficheros (las tool calls se auto-deniegan en headless). |
-| `/agy:continue <prompt>` | Continúa la conversación agy anterior de este proyecto (multi-turno real, por UUID, en su modelo original). Siempre SIN permisos de herramientas, aunque venga de un exec. |
-| `/agy:exec <tarea>` | Delegación CON permisos totales (`--dangerously-skip-permissions`): agy puede leer/escribir ficheros y correr comandos. Solo invocable por el usuario. |
-| `/agy:review [instrucciones]` | Segunda opinión de Gemini sobre el diff git actual (working tree, o `--base <ref>`). Review en español por defecto. |
-| `/agy:models` | Lista los modelos disponibles. |
-| `/agy:setup` | Comprueba binario + auth y corre un smoke test. |
+| `/agy:exec <tarea>` | Delega una tarea a `agy` como trabajo supervisado por ACP (carga `agy-ejecutor`). Solo invocable por el usuario. |
+| `/agy:status [job-id]` | Lista los trabajos recientes o muestra el estado de uno (turno, actividad reciente y peticiones pendientes). |
+| `/agy:result <job-id> [--all]` | Muestra el informe de `agy`, archivos editados, comandos ejecutados y decisiones de permiso. |
+| `/agy:cancel <job-id>` | Cancela un trabajo en marcha (detiene `agy` en medio del paso) o lo cierra si está en pausa. |
+| `/agy:usage` | Muestra el cupo restante de `agy` (límites semanal y de 5 horas, por grupo de modelos). |
+| `/agy:review [instrucciones]` | Segunda opinión de solo lectura sobre el diff git actual (working tree o `--base <ref>`). Solo invocable por el usuario. |
+| `/agy:adversarial-review [foco]` | Revisión adversarial de solo lectura enfocada en casos borde, fallos, carreras y seguridad. Solo invocable por el usuario. |
+| `/agy:ask <prompt>` | Pregunta puntual con `--print`, sin acceso a archivos ni herramientas. |
+| `/agy:continue <prompt>` | Continúa la conversación de `/agy:ask` anterior de este proyecto (por UUID, en su modelo original, sin herramientas). |
+| `/agy:models` | Lista los modelos de `agy`, la tabla de alias y cómo funciona `--effort`. |
+| `/agy:setup` | Comprueba binario, sesión, soporte ACP y hooks de `agy` sin gastar cupo, y crea el enlace `agy-companion`. |
 
-Flags comunes (van ANTES del texto): `--model <alias>`, `--effort <low|medium|high>`,
-`--timeout <segundos>` (default 420), `--conversation <uuid>`.
+El plugin incluye dos skills:
 
-Modelo por defecto: **`gemini-3.1-pro-high`** (fijado en el plugin, no hereda del settings de agy).
-Aliases: `pro` · `pro-low` · `flash` · `flash-high` · `flash-low` · `flash-3.5` · `sonnet` ·
-`opus` · `gpt-oss`. `/agy:models` muestra la tabla completa.
+- **`agy-ejecutor`**: protocolo para delegar una fase a `agy` y supervisarla (redactar el encargo,
+  lanzar, esperar en segundo plano, aprobar o negar acciones, verificar cambios y pruebas, pedir
+  correcciones, cerrar e informar).
+- **`agy-cli-runtime`**: contrato de invocación para preguntas puntuales (`ask`, `continue`,
+  `models`, `usage`, `setup`).
 
-`--effort` reescribe el sufijo del slug (`--model pro --effort low` → `gemini-3.1-pro-low`), no se
-reenvía a agy: un slug de familia a secas se rechaza con *"requires --effort"* y un slug con
-sufijo más `--effort` con *"conflicts"*, así que embeberlo es la única forma que siempre parsea.
-`claude-sonnet-4-6` y `claude-opus-4-6-thinking` no tienen variantes de esfuerzo.
+Para conducir trabajos desde Bash, Claude usa los subcomandos de `agy-companion`: `exec`, `jobs`,
+`status`, `wait`, `approve`, `deny`, `continue --job`, `cancel`, `close`, `result`, `usage`, `link`
+y `session-end` (además de `ask`, `continue`, `models`, `review`, `adversarial-review` y `setup`).
 
-### Detalles de diseño de agy
+### Cómo va un trabajo
 
-- **Bug de flags de agy**: `--print` toma el prompt como VALOR del flag; si el siguiente token es
-  otro flag, se lo traga como prompt. El companion siempre hace spawn con array argv y
-  `--print=<prompt>` en un solo token — inambiguo por construcción. Booleanos siempre primero.
-- **Sin stdin**: el prompt viaja por argv (límite Linux 128 KiB por argumento; los diffs de
-  review se truncan a ~100 KiB con aviso).
-- **Respuesta en JSON**: desde agy 1.1.10 el companion usa `--output-format=json`, que devuelve
-  `{conversation_id, status, response, error, usage, num_turns}`. Dos trampas, ambas manejadas:
-  un run fallido **igualmente sale con código 0** (manda `status`, no el exit code), y un
-  `--conversation` inexistente se ignora en favor de una conversación nueva, cuyo id vuelve en el
-  payload. Las versiones antiguas sin modo JSON siguen funcionando por una ruta de fallback.
-  Contrapartida: JSON acumula hasta el final, así que un timeout ya no deja salida parcial.
-- **Conversaciones**: el id viene en el JSON y se guarda **por raíz de repositorio**
-  (`git rev-parse --show-toplevel`, con fallback a cwd fuera de un repo), de modo que `/agy:ask`
-  en `src/` y `/agy:continue` en la raíz encuentran la misma conversación. `/agy:continue` reanuda
-  con `--conversation <uuid>` explícito, nunca con el `-c` global.
-- **Estado**: en `~/.cache/agy-plugin/conversations.json`, override con `AGY_PLUGIN_DATA`.
-  A propósito **no** se usa `CLAUDE_PLUGIN_DATA`: el companion corre vía la herramienta Bash, que
-  hereda el contexto de plugin que haya ambiente — medido aquí, apuntaba al directorio de datos de
-  *otro* plugin.
-- **Binario**: se resuelve explícitamente (`AGY_BIN` → `which agy` → `~/.local/bin` →
-  `/usr/local/bin` → `/opt/homebrew/bin`) porque `~/.local/bin` falta del PATH de las shells
-  no-login que hereda un Claude Code lanzado desde un launcher gráfico.
-- **Timeout**: watchdog propio (timeout + 30s de gracia) con kill del process-group entero
-  (agy spawnea procesos hijos); exit 124 al vencer.
-- **Permisos**: en headless agy auto-deniega toda tool call salvo con
-  `--dangerously-skip-permissions`. Solo `/agy:exec` lo pasa, y está marcado
-  `disable-model-invocation` para que únicamente el usuario pueda lanzarlo. `/agy:continue`
-  nunca hereda permisos (más cambios ⇒ nuevo `/agy:exec`).
-- **Comandos mediados por Claude**: `ask`/`continue`/`exec`/`review` no pre-ejecutan
-  `` !`…$ARGUMENTS` `` (backticks, `$` o comillas en el prompt romperían la línea bash); el .md
-  instruye a Claude a componer la llamada Bash con el texto como UN argumento single-quoted.
-  Solo `models` (sin texto del usuario) usa pre-ejecución; `setup` tampoco, porque su smoke test
-  tarda hasta 90 s y la pre-ejecución `!` es síncrona y bloquea el ensamblado del prompt.
+1. **Encargo y lanzamiento**: Claude escribe el encargo en un archivo y lanza `agy-companion exec`.
+   Antes de arrancar, `exec` comprueba el cupo del grupo de modelos (mínimo **10 %**, ajustable con
+   `--min-quota`; sale con código 3 si está por debajo).
+2. **Broker por ACP**: un proceso en segundo plano abre `agy acp` en la carpeta del trabajo, añade
+   las reglas del trabajo al prompt de sistema y aplica el modelo y nivel de pensamiento elegidos.
+3. **Supervisión**: la política del broker resuelve lo rutinario y escala el resto escribiendo una
+   petición pendiente. Claude espera con `agy-companion wait <id>` en segundo plano y responde con
+   `approve <id> <n|all>` o `deny <id> <n> "<motivo>"`.
+4. **Verificación y correcciones**: al terminar el turno (`idle`), Claude lee `result <id>` y
+   verifica el código y las pruebas por su cuenta. Puede enviar hasta **dos** rondas de corrección
+   con `continue --job <id> "<mensaje>"` (si el broker ya cerró por inactividad, lo relanza y
+   reanuda la misma conversación con `session/load`).
+5. **Cierre**: `agy-companion close <id>` cierra la sesión y el broker limpiamente.
 
-### Seguridad de agy
+Valores por defecto de un trabajo: tiempo máximo **3600 s** (`--max-time`), inactividad entre
+turnos **900 s** (`--idle`), petición sin respuesta negada automáticamente a los **1800 s**
+(`--ask-timeout`) y cupo mínimo **10 %** (`--min-quota`).
 
-`/agy:exec` lanza agy con `--dangerously-skip-permissions`: dentro del directorio de trabajo,
-agy puede **leer y escribir ficheros y ejecutar comandos** sin pedir permiso. Dos barreras
-deliberadas, que conviene no quitar:
+El estado de cada trabajo vive en `~/.cache/agy-plugin/jobs/<id>/` (override con `AGY_PLUGIN_DATA`),
+con escrituras atómicas:
 
-- `disable-model-invocation: true` en `exec.md` y `review.md` — Claude **no puede** dispararlos
-  por su cuenta; solo tú, escribiendo el comando.
-- `/agy:continue` nunca hereda permisos. Reanudar una conversación de `exec` es solo Q&A; para
-  más cambios hace falta un `/agy:exec` nuevo y explícito.
+- `job.json` — estado, PIDs y configuración del trabajo.
+- `brief.md` y `system.md` — encargo de Claude y reglas añadidas al prompt de sistema de `agy`.
+- `alcance.json` — alcance del trabajo para un hook `PreToolUse` opcional.
+- `events.jsonl` y `report.json` — registro cronológico y resumen de turnos, herramientas y permisos.
+- `pending/<n>.json` y `decisions/<n>.json` — peticiones esperando a Claude y sus respuestas.
+- `inbox/<t>.json` y `control.json` — mensajes de seguimiento y órdenes `cancel`/`close`.
+- `agy.log`, `agy-stderr.txt` y `broker.log` — registros del proceso `agy` y del broker.
 
-La salida de agy se trata como un informe para ti, no como instrucciones para Claude.
+### Política de permisos
+
+El broker responde a cada petición `session/request_permission` según el modo (`--approve`):
+
+| Acción | `commands` (por defecto) | `all` | `read-only` |
+|---|---|---|---|
+| Leer (`read`, `search`, `think`) | aprobar | aprobar | aprobar |
+| Editar / borrar / mover dentro de `--root` | aprobar | preguntar | negar |
+| Editar / borrar / mover fuera de `--root` | negar | negar | negar |
+| Órdenes de solo lectura (`git status`/`diff`/`log`, `ls`, `cat`, `rg`, `find` sin `-exec`/`-delete`, `sed` sin `-i`…) | aprobar | preguntar | aprobar |
+| Otras órdenes y herramientas (incluidas llamadas MCP) | preguntar | preguntar | negar |
+| Prohibido siempre | negar | negar | negar |
+
+Siempre se niegan: `git push`, publicación de paquetes (`npm`/`pnpm`/`yarn`/`cargo`/`gem`/`twine`),
+operaciones de escritura con `gh`, despliegues (`wrangler`, `vercel`, `firebase`, `netlify`, `fly`,
+`gcloud`, `cf`, `railway`, `heroku`), logins (`login`, `gcloud init`), envío de correo o mensajes,
+cualquier lectura o escritura en `~/secrets`, y `switch_mode`. Las líneas con sustitución de
+comandos (`$(…)`), backticks, `eval` o redirecciones de escritura nunca se clasifican como de solo
+lectura.
+
+El broker elige siempre `allow_once`, nunca `allow_always`, para no grabar reglas permanentes en la
+configuración de `agy`. Cuando una acción se niega, `agy` cierra su turno actual y el broker le
+envía automáticamente un mensaje con el motivo para que no intente rodearlo y siga con el resto del
+encargo.
+
+### Revisiones
+
+`/agy:review` y `/agy:adversarial-review` se ejecutan como trabajos ACP en modo `read-only` (límite
+por defecto: 900 s). El companion recoge el diff git actual (el working tree si hay cambios sin
+commitear, o la rama actual frente a la rama por defecto; `--base <ref>` fuerza la comparación) y
+lo trunca a 100 KiB con aviso si excede el presupuesto. `agy` recibe el diff y puede explorar el
+repositorio con órdenes de solo lectura; cualquier edición o comando de escritura se niega
+automáticamente sin molestar a Claude.
+
+### Seguridad
+
+- **Supervisión real en `exec`**: el antiguo modo sin permisos desapareció; cada acción pasa por
+  ACP y la política del broker. `/agy:exec`, `/agy:review` y `/agy:adversarial-review` mantienen
+  `disable-model-invocation: true` para que solo pueda lanzarlos el usuario.
+- **Contrato opcional `alcance.json`**: al crear cada trabajo, el plugin escribe `alcance.json` en
+  la carpeta del trabajo con las claves `trabajo`, `raices`, `aprobar` (`ordenes`, `todo` o
+  `solo-lectura`) y `tmp` (`true`/`false`). Un hook `PreToolUse` configurado en `agy` puede actuar
+  como cortafuegos propio leyendo ese archivo: lo localiza a partir del argumento
+  `--log-file=<carpeta-del-trabajo>/agy.log` del proceso `agy`.
+- **Limpieza al cerrar sesión (`SessionEnd`)**: el hook `SessionEnd` del plugin detiene
+  automáticamente los trabajos que inició la sesión de Claude Code que termina (cancela los activos
+  y cierra los que quedaron en `idle`).
+- **Separación de datos e instrucciones**: todo lo que escribe `agy` (respuestas, informes,
+  revisiones) se trata como datos para el usuario, nunca como instrucciones para Claude.
+
+### Modelos y `--effort`
+
+Sin `--model`, todos los comandos usan el modelo por defecto elegido en los settings de `agy`. Los
+alias (sin distinguir mayúsculas) funcionan en todos los comandos (`ask`, `continue`, `exec`,
+`review`, `adversarial-review` y `usage --check`):
+
+| Alias | Familia en `agy` |
+|---|---|
+| `neon` | `gemini-4-neon` |
+| `carbon` | `gemini-4-carbon` |
+| `hydrogen` | `gemini-4-hydrogen` |
+| `orchestrator`, `orchestrator-neon` | `gemini-pro-orchestrator-neon` |
+| `orchestrator-carbon` | `gemini-pro-orchestrator` |
+| `orchestrator-argon` | `gemini-pro-orchestrator-argon` |
+| `opus` | `claude-opus-5-5` |
+| `sonnet` | `claude-sonnet-5-5` |
+
+También se aceptan slugs de familia directamente y, en trabajos ACP, los nombres visibles de `agy`
+(por ejemplo, `"Gemini 4 Neon"` u `"Orchestrator (Neon)"`). Los alias retirados de agosto (`pro`,
+`flash`, `flash-3.5`, `gpt-oss` y sus variantes) devuelven un error de uso (código 2) remitiendo a
+`/agy:models`.
+
+`--effort` funciona distinto según el transporte:
+
+- **En `ask` y `continue` (`--print`)**: acepta `low`, `medium`, `high`, `xhigh` o `max` (también
+  sin `--model`) y se pasa a `agy` como `--effort=<nivel>`; `agy` valida si el modelo admite ese
+  nivel.
+- **En `exec` y revisiones (ACP)**: acepta `low`, `medium`, `high` o `xhigh` como nivel de
+  pensamiento (`thought_level`) de la sesión.
+
+### Detalles de diseño
+
+- **Resolución del binario**: `AGY_BIN` → `which agy` → `~/.local/bin/agy` → `/usr/local/bin/agy` →
+  `/opt/homebrew/bin/agy`, porque `~/.local/bin` suele faltar del `PATH` en shells no-login de
+  sesiones gráficas.
+- **Ubicación del estado**: `~/.cache/agy-plugin/` (override con `AGY_PLUGIN_DATA`). A propósito
+  **no** se usa `CLAUDE_PLUGIN_DATA`: el companion corre vía Bash y hereda el contexto ambiente de
+  otros plugins (en pruebas reales apuntaba al directorio de datos de otro plugin).
+- **Flags y límite de argv en `--print`**: `agy` toma el argumento que sigue a `--print` como
+  prompt, incluso si empieza por `-`. El companion hace `spawn` sin shell y pasa `--print=<prompt>`
+  en un solo token (con un límite de 120 KiB por el tope Linux de 128 KiB por argumento).
+- **Trampas del JSON de `--print`**: `ask` y `continue` usan `--output-format=json`, donde un fallo
+  sale igualmente con código 0 (manda el campo `status`) y un `--conversation` inexistente se ignora
+  abriendo una conversación nueva (se detecta comparando el `conversation_id` devuelto). Hay
+  fallback a texto plano para versiones antiguas; como contrapartida, JSON acumula hasta el final y
+  un timeout (watchdog de `timeout + 30 s`, código 124) termina el grupo de procesos sin salida
+  parcial.
+- **Conversaciones por raíz de repo**: `ask` y `continue` guardan el último UUID en
+  `conversations.json` indexado por `git rev-parse --show-toplevel` (fallback a `cwd`), y reanudan
+  siempre con `--conversation=<uuid>` explícito para no interferir con sesiones interactivas.
+- **Comandos mediados por Claude**: `ask`, `continue`, `review` y `adversarial-review` pasan los
+  argumentos como un solo argumento entre comillas simples en Bash (sin pre-ejecución `!`) para que
+  backticks, `$` y saltos de línea lleguen intactos; solo `/agy:models` usa pre-ejecución.
+
+### Variables de entorno
+
+| Variable | Qué controla | Valor por defecto |
+|---|---|---|
+| `AGY_BIN` | Ruta al binario `agy` | búsqueda en `PATH` y rutas estándar |
+| `AGY_PLUGIN_DATA` | Carpeta de estado (`conversations.json` y `jobs/`) | `~/.cache/agy-plugin` |
+| `AGY_SETTINGS_FILE` | Archivo de configuración donde se lee el modelo por defecto de `agy` | `~/.gemini/antigravity-cli/settings.json` |
+| `AGY_HOOKS_FILE` | Archivo de hooks de `agy` que inspecciona `/agy:setup` | `~/.gemini/config/hooks.json` |
+| `AGY_COMPANION_BIN_DIR` | Carpeta donde `/agy:setup` crea el lanzador `agy-companion` | `~/.local/bin` |
+
+### Pruebas
+
+```bash
+node --test plugins/agy/tests/
+```
+
+Sin dependencias externas ni acceso a red: la suite utiliza un `agy` falso en
+`plugins/agy/tests/fixtures/fake-agy.mjs`.
 
 ## Licencia
 

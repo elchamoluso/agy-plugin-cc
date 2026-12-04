@@ -26,7 +26,7 @@ Subcommands:
 
 Rules:
 - Pass the user's question as-is. Optional leading flags: `--model <alias or slug>`,
-  `--effort <low|medium|high>` (only with `--model`) and `--timeout <seconds>`.
+  `--effort <low|medium|high|xhigh|max>` and `--timeout <seconds>`.
 - Without `--model`, agy's own default model is used (the one chosen in agy's settings). Leave
   it unless the user asks otherwise.
 - Return the stdout verbatim, including the `[agy-companion]` trailer (it carries the

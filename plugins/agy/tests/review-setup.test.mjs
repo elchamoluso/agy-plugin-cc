@@ -133,15 +133,23 @@ test("setup checks agy without spending quota and manages the command link", asy
   assert.equal(fs.existsSync(link), false);
 });
 
-test("ask without --model leaves the model to agy", async () => {
+test("ask without --model leaves the model to agy, with or without --effort", async () => {
   const env = environment([]);
   const r = await companion(["ask", "hola"], env, { cwd: base });
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /^fake answer\n/);
   assert.match(r.stdout, /model "agy default"/);
-  const call = fakeLog(env.FAKE_AGY_LOG).find((e) => e.argv?.some((a) => a.startsWith("--print=")));
-  assert.equal(call.argv.some((a) => a.startsWith("--model")), false);
-  assert.equal((await companion(["ask", "--effort low hola"], env, { cwd: base })).code, 1);
+  const first = fakeLog(env.FAKE_AGY_LOG).find((e) => e.argv?.some((a) => a.startsWith("--print=")));
+  assert.equal(first.argv.some((a) => a.startsWith("--model")), false);
+  assert.equal(first.argv.some((a) => a.startsWith("--effort")), false);
+
+  const withEffort = await companion(["ask", "--effort low hola"], env, { cwd: base });
+  assert.equal(withEffort.code, 0, withEffort.stderr);
+  const calls = fakeLog(env.FAKE_AGY_LOG).filter((e) => e.argv?.some((a) => a.startsWith("--print=")));
+  const second = calls[calls.length - 1];
+  assert.equal(second.argv.some((a) => a.startsWith("--model")), false);
+  assert.ok(second.argv.includes("--effort=low"));
+  assert.ok(second.argv.indexOf("--effort=low") < second.argv.indexOf("--print=hola"));
 });
 
 test("PreToolUse hooks are found at the top, under hooks, or under a named group", () => {

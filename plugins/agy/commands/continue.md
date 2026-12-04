@@ -1,6 +1,6 @@
 ---
 description: Continue the previous /agy:ask conversation for this project (multi-turn follow-up in the same context). Q&A only, no tool access.
-argument-hint: '[--conversation <uuid>] [--model <alias>] [--effort <low|medium|high>] [--timeout <seconds>] <follow-up prompt>'
+argument-hint: '[--conversation <uuid>] [--model <alias>] [--effort <low|medium|high|xhigh|max>] [--timeout <seconds>] <follow-up prompt>'
 allowed-tools: Bash(node:*)
 ---
 

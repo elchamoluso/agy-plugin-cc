@@ -12,6 +12,7 @@ import { parseArgs } from "node:util";
 
 import { AcpConnection } from "./acp.mjs";
 import { DIFF_BUDGET_BYTES, collectReviewContext, ensureGitRepository, truncateToBudget } from "./git.mjs";
+import { UsageError, resolveModelAlias } from "./models.mjs";
 import { binaryAvailable, runCommand } from "./process.mjs";
 import { APPROVE_MODES, realPath } from "./policy.mjs";
 import {
@@ -37,7 +38,7 @@ const DEFAULTS = { maxSeconds: 3600, idleSeconds: 900, askTimeoutSeconds: 1800, 
 const SETTINGS_FILE = path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export class UsageError extends Error {}
+export { UsageError };
 
 function seconds(value, name, { min = 1, max = 86_400 } = {}) {
   if (value === undefined) {
@@ -151,7 +152,8 @@ export function handleUsage(argv, ctx) {
     }
   }
   if (values.check !== undefined) {
-    const problem = quotaProblem(groups, values.model ?? agyDefaultModel().model, Number(values.check));
+    const requestedModel = resolveModelAlias(values.model);
+    const problem = quotaProblem(groups, requestedModel ?? agyDefaultModel().model, Number(values.check));
     if (problem) {
       ctx.out(`[agy-companion] quota too low: ${problem}\n`);
       return 3;
@@ -213,6 +215,7 @@ export async function handleExec(argv, ctx) {
     "min-quota": { type: "string" },
     json: { type: "boolean" }
   });
+  const requestedModel = resolveModelAlias(values.model);
   const cwd = realPath(values.cwd ?? process.cwd());
   if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
     throw new UsageError(`--cwd ${cwd} is not a folder`);
@@ -239,8 +242,8 @@ export async function handleExec(argv, ctx) {
   }
 
   const fallback = agyDefaultModel();
-  const model = values.model ?? fallback.model;
-  const effort = values.effort ?? (values.model ? null : fallback.effort);
+  const model = requestedModel ?? fallback.model;
+  const effort = values.effort ?? (requestedModel ? null : fallback.effort);
 
   const minQuota = Number(values["min-quota"] ?? DEFAULTS.minQuota);
   if (!Number.isFinite(minQuota) || minQuota < 0 || minQuota > 100) {
@@ -610,6 +613,7 @@ export function reviewBrief({ label, stat, diff, truncated, originalKiB, extra, 
 
 export async function handleReview(raw, ctx, { adversarial }) {
   const { options, prompt: extra } = ctx.extractLeadingFlags(raw);
+  const requestedModel = resolveModelAlias(options.model);
   const repo = realPath(ensureGitRepository(process.cwd()));
   const context = collectReviewContext(process.cwd(), { base: options.base ?? null });
   if (!context.diff.trim()) {
@@ -628,8 +632,8 @@ export async function handleReview(raw, ctx, { adversarial }) {
   });
 
   const fallback = agyDefaultModel();
-  const model = options.model ?? fallback.model;
-  const effort = options.effort ?? (options.model ? null : fallback.effort);
+  const model = requestedModel ?? fallback.model;
+  const effort = options.effort ?? (requestedModel ? null : fallback.effort);
   const problem = quotaProblem(readUsage(ctx.agyBinary), model, DEFAULTS.minQuota);
   if (problem) {
     ctx.out(`[agy-companion] review not started — agy quota too low: ${problem}\n`);

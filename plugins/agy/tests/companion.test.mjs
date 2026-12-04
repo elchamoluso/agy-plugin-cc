@@ -124,3 +124,51 @@ test("agy's default model: a thinking level in parentheses, or a name with them"
   assert.deepEqual(read("Claude Opus 5.5"), { model: "Claude Opus 5.5", effort: null });
   assert.deepEqual(agyDefaultModel(path.join(base, "missing.json")), { model: null, effort: null });
 });
+
+test("ask resolves model aliases, forwards --effort, and rejects retired aliases or invalid effort", async () => {
+  const env = environment([]);
+  const ok = await companion(["ask", "--model opus --effort high hola"], env, { cwd: base });
+  assert.equal(ok.code, 0, ok.stderr);
+  const call = fakeLog(env.FAKE_AGY_LOG).find((e) => e.argv?.some((a) => a.startsWith("--print=")));
+  assert.ok(call.argv.includes("--model=claude-opus-5-5"));
+  assert.ok(call.argv.includes("--effort=high"));
+  assert.ok(call.argv.indexOf("--effort=high") < call.argv.indexOf("--print=hola"));
+
+  const retired = await companion(["ask", "--model pro hola"], env, { cwd: base });
+  assert.equal(retired.code, 2);
+  assert.match(retired.stderr, /retired/i);
+  assert.match(retired.stderr, /\/agy:models/);
+
+  const badEffort = await companion(["ask", "--effort superalto hola"], env, { cwd: base });
+  assert.equal(badEffort.code, 2);
+  assert.match(badEffort.stderr, /--effort must be one of/);
+
+  const listed = await companion(["models"], env, { cwd: base });
+  assert.equal(listed.code, 0, listed.stderr);
+  assert.match(listed.stdout, /opus\s+→ claude-opus-5-5/);
+  assert.match(listed.stdout, /low\|medium\|high\|xhigh\|max/);
+});
+
+test("exec resolves model aliases before quota check and stores the family in job.json", async () => {
+  const root = tmpDir("agy-root-");
+  const env = environment([[{ say: "Done with Opus." }]]);
+  const started = await companion(["exec", "--cwd", root, "--model", "opus", "--json", "Do it."], env);
+  assert.equal(started.code, 0, started.stderr);
+  const { id } = JSON.parse(started.stdout);
+
+  const idle = await companion(["wait", id, "--timeout", "20"], env);
+  assert.equal(idle.code, 0, idle.stderr);
+  const saved = JSON.parse(fs.readFileSync(path.join(env.AGY_PLUGIN_DATA, "jobs", id, "job.json"), "utf8"));
+  assert.equal(saved.model, "claude-opus-5-5");
+  await companion(["close", id], env);
+
+  const configCalls = fakeLog(env.FAKE_AGY_LOG)
+    .filter((e) => e.in?.method === "session/set_config_option")
+    .map((e) => [e.in.params.configId, e.in.params.value]);
+  assert.deepEqual(configCalls, [["model", "claude-opus-5-5"]]);
+
+  const lowClaude = environment([], { quota: 0.9, claudeQuota: 0.05 });
+  const refused = await companion(["exec", "--cwd", root, "--model", "opus", "Do it."], lowClaude);
+  assert.equal(refused.code, 3);
+  assert.match(refused.stdout, /Claude and GPT models: Weekly Limit Remaining 5%/);
+});

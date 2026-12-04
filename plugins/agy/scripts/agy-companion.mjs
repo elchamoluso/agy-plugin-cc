@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 
 import { runCommand, terminateProcessTree, killProcessTree } from "./lib/process.mjs";
 import { stateKey } from "./lib/git.mjs";
+import { MODEL_ALIASES, PRINT_EFFORTS, resolveModelAlias } from "./lib/models.mjs";
 import {
   UsageError,
   handleApprove,
@@ -34,55 +35,18 @@ import {
   handleWait
 } from "./lib/job-commands.mjs";
 
-// agy accepts both canonical slugs (what `agy models` prints) and display labels. We speak
-// slugs: no spaces, no quoting hazard. Without --model, agy's own default (its settings)
-// is used: hard-coding one here went stale when agy's model line changed.
-const MODEL_ALIASES = new Map([
-  ["pro", "gemini-3.1-pro-high"],
-  ["pro-high", "gemini-3.1-pro-high"],
-  ["pro-low", "gemini-3.1-pro-low"],
-  ["flash", "gemini-3.6-flash-medium"],
-  ["flash-high", "gemini-3.6-flash-high"],
-  ["flash-medium", "gemini-3.6-flash-medium"],
-  ["flash-low", "gemini-3.6-flash-low"],
-  ["flash-3.5", "gemini-3.5-flash-medium"],
-  ["flash-3.5-high", "gemini-3.5-flash-high"],
-  ["flash-3.5-medium", "gemini-3.5-flash-medium"],
-  ["flash-3.5-low", "gemini-3.5-flash-low"],
-  ["sonnet", "claude-sonnet-4-6"],
-  ["opus", "claude-opus-4-6-thinking"],
-  ["gpt-oss", "gpt-oss-120b-medium"]
-]);
-
-// agy's contract: a bare family slug (`gemini-3.1-pro`) is rejected with "requires --effort",
-// and a slug that already carries an effort suffix plus `--effort` is rejected with "conflicts".
-// So the effort always travels INSIDE the slug and `--effort` is never forwarded to agy.
-const EFFORTS = new Set(["low", "medium", "high"]);
-const EFFORT_SUFFIX = /-(low|medium|high)$/;
-// These have no effort variants at all; appending one would build a slug agy rejects.
-const NO_EFFORT_MODELS = new Set(["claude-sonnet-4-6", "claude-opus-4-6-thinking"]);
-
-function resolveModel(value, effort) {
-  if (!value) {
-    if (effort) {
-      throw new Error("--effort needs --model here (it rewrites the model slug's effort suffix)");
-    }
+function resolvePrintEffort(value) {
+  if (value === undefined || value === null) {
     return null;
   }
-  const model = MODEL_ALIASES.get(value.toLowerCase()) ?? value;
+  const effort = String(value).trim().toLowerCase();
   if (!effort) {
-    return model;
+    return null;
   }
-  if (!EFFORTS.has(effort.toLowerCase())) {
-    throw new Error(`--effort must be one of low, medium, high (got "${effort}")`);
+  if (!PRINT_EFFORTS.includes(effort)) {
+    throw new UsageError(`--effort must be one of ${PRINT_EFFORTS.join(", ")} (got "${value}")`);
   }
-  if (NO_EFFORT_MODELS.has(model)) {
-    throw new Error(
-      `Model "${model}" has no effort variants — drop --effort, or pick a model that has them ` +
-        `(e.g. gemini-3.1-pro-${effort.toLowerCase()}).`
-    );
-  }
-  return `${model.replace(EFFORT_SUFFIX, "")}-${effort.toLowerCase()}`;
+  return effort;
 }
 const DEFAULT_TIMEOUT_SECONDS = 420;
 const WATCHDOG_GRACE_SECONDS = 30;
@@ -257,7 +221,7 @@ function recallConversation() {
 // swallowed as its value. Never goes through a shell.
 // ---------------------------------------------------------------------------
 
-function buildAgyArgs({ prompt, model, conversationId, timeoutSeconds }) {
+function buildAgyArgs({ prompt, model, effort, conversationId, timeoutSeconds }) {
   const args = [];
   if (conversationId) {
     args.push(`--conversation=${conversationId}`);
@@ -265,6 +229,9 @@ function buildAgyArgs({ prompt, model, conversationId, timeoutSeconds }) {
   args.push("--output-format=json");
   if (model) {
     args.push(`--model=${model}`);
+  }
+  if (effort) {
+    args.push(`--effort=${effort}`);
   }
   args.push(`--print-timeout=${timeoutSeconds}s`);
   args.push(`--print=${prompt}`);
@@ -353,17 +320,18 @@ function runAgy(agyArgs, timeoutSeconds) {
 
 async function executePrompt({ prompt, options, conversationId }) {
   if (!prompt) {
-    throw new Error("Empty prompt. Usage: [--model <alias>] [--effort <low|medium|high>] [--timeout <s>] <prompt text>");
+    throw new UsageError(`Empty prompt. Usage: [--model <alias>] [--effort <${PRINT_EFFORTS.join("|")}>] [--timeout <s>] <prompt text>`);
   }
   if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) {
     throw new Error(`Prompt exceeds ${Math.floor(MAX_PROMPT_BYTES / 1024)} KiB (Linux argv limit). Shorten it.`);
   }
 
-  const model = resolveModel(options.model, options.effort);
+  const model = resolveModelAlias(options.model);
+  const effort = resolvePrintEffort(options.effort);
   const timeoutSeconds = parseTimeout(options);
 
   const result = await runAgy(
-    buildAgyArgs({ prompt, model, conversationId, timeoutSeconds }),
+    buildAgyArgs({ prompt, model, effort, conversationId, timeoutSeconds }),
     timeoutSeconds
   );
 
@@ -488,14 +456,14 @@ function handleModels() {
     process.stdout.write(result.stderr);
     process.exit(result.status || 1);
   }
-  process.stdout.write("\nWithout --model, the plugin uses agy's own default (the model chosen in agy's settings).\n");
-  process.stdout.write("Override per call with --model <alias or slug>. Aliases for ask/continue:\n");
-  for (const [alias, slug] of MODEL_ALIASES) {
-    process.stdout.write(`  ${alias.padEnd(16)} → ${slug}\n`);
+  process.stdout.write("\nWithout --model, every command uses agy's own default (the model chosen in agy's settings).\n");
+  process.stdout.write("Override per call with --model <alias, slug, or display name>. Aliases:\n");
+  for (const [alias, family] of MODEL_ALIASES) {
+    process.stdout.write(`  ${alias.padEnd(20)} → ${family}\n`);
   }
   process.stdout.write(
-    "\n--effort <low|medium|high> rewrites the slug's effort suffix (--model pro --effort low\n" +
-      `→ gemini-3.1-pro-low). Not available for: ${[...NO_EFFORT_MODELS].join(", ")}.\n`
+    `\n--effort in ask/continue (--print): ${PRINT_EFFORTS.join("|")} (passed to agy, which validates the model/effort pair).\n` +
+      "--effort in exec and reviews (ACP): low|medium|high|xhigh (session thinking level).\n"
   );
 }
 

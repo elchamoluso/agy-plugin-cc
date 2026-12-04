@@ -22,12 +22,17 @@ if (process.argv.some((a) => a.startsWith("--print="))) {
   process.stdout.write(JSON.stringify({ conversation_id: "conv-1", status: "SUCCESS", response: "fake answer", usage: { total_tokens: 10 }, num_turns: 1 }));
   process.exit(0);
 }
+if (process.argv[2] === "models") {
+  process.stdout.write("gemini-4-neon\ngemini-4-carbon\nclaude-opus-5-5\nclaude-sonnet-5-5\n");
+  process.exit(0);
+}
 if (process.argv[2] === "usage") {
   const fraction = scenario.quota ?? 0.9;
+  const claudeFraction = scenario.claudeQuota ?? 1;
   process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [
     { name: "Gemini Models", buckets: [{ id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: fraction, reset_time: "2026-12-10T00:00:00Z" },
       { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.95, reset_time: "2026-12-05T00:00:00Z" }] },
-    { name: "Claude and GPT models", buckets: [{ id: "cg-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" }] }
+    { name: "Claude and GPT models", buckets: [{ id: "cg-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: claudeFraction, reset_time: "1970-01-01T00:00:00Z" }] }
   ] } } }));
   process.exit(0);
 }
@@ -41,8 +46,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const CONFIG = [
   { id: "model", name: "Model", type: "select", currentValue: "gemini-4-neon",
-    options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }, { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
-      { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }] },
+    options: [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      { value: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      { value: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)" },
+      { value: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)" },
+      { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" }
+    ] },
   { id: "thought_level", name: "Thinking Level", type: "select", currentValue: "high",
     options: [{ value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }, { value: "xhigh", name: "Extra" }] }
 ];
