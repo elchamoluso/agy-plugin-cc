@@ -75,7 +75,7 @@ export function readText(file, fallback = "") {
 }
 
 // spec: { cwd, roots, approve, model, effort, brief, systemAppend, maxSeconds, idleSeconds,
-//         askTimeoutSeconds, agyCommand, id? }
+//         askTimeoutSeconds, agyCommand, kind?, claudeSession?, id? }
 export function createJob(spec) {
   const id = spec.id ?? newJobId();
   const dir = jobDir(id);
@@ -98,6 +98,9 @@ export function createJob(spec) {
     idleSeconds: spec.idleSeconds,
     askTimeoutSeconds: spec.askTimeoutSeconds,
     agyCommand: spec.agyCommand,
+    kind: spec.kind ?? "exec",
+    // Which Claude Code session started it, so its SessionEnd hook can stop it.
+    claudeSession: spec.claudeSession ?? process.env.CLAUDE_CODE_SESSION_ID ?? null,
     status: "starting",
     turn: 0,
     pending: 0,

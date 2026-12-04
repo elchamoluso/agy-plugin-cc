@@ -1,0 +1,27 @@
+{
+  "description": "agy plugin: keep the agy-companion command link current, and stop this session's delegated agy jobs when the session ends.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs\" link --quiet --only-refresh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/agy-companion.mjs\" session-end",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -10,10 +10,13 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-import { runCommand } from "./process.mjs";
+import { AcpConnection } from "./acp.mjs";
+import { DIFF_BUDGET_BYTES, collectReviewContext, ensureGitRepository, truncateToBudget } from "./git.mjs";
+import { binaryAvailable, runCommand } from "./process.mjs";
 import { APPROVE_MODES, realPath } from "./policy.mjs";
 import {
   FINAL,
+  appendEvent,
   brokerAlive,
   createJob,
   effectiveStatus,
@@ -80,6 +83,17 @@ export function agyDefaultModel(file = process.env.AGY_SETTINGS_FILE || SETTINGS
     return { model: m[1], effort: m[2].trim() };
   }
   return { model: label || null, effort: null };
+}
+
+// Waits until the job leaves `starting` (or gives up after `ms`).
+async function settle(id, ms = 30_000) {
+  const until = Date.now() + ms;
+  let current = loadJob(id);
+  while (current.status === "starting" && Date.now() < until) {
+    await sleep(250);
+    current = loadJob(id);
+  }
+  return current;
 }
 
 // --- Quota -------------------------------------------------------------------------------
@@ -254,14 +268,8 @@ export async function handleExec(argv, ctx) {
     agyCommand: ctx.agyCommand
   });
   spawnBroker(job);
-
   // Give the broker a moment to open the agy session, so obvious failures show up here.
-  const until = Date.now() + 30_000;
-  let current = loadJob(job.id);
-  while (current.status === "starting" && Date.now() < until) {
-    await sleep(250);
-    current = loadJob(job.id);
-  }
+  const current = await settle(job.id);
   if (values.json) {
     ctx.out(`${JSON.stringify({ id: job.id, status: effectiveStatus(current), dir: job.dir }, null, 2)}\n`);
   } else {
@@ -565,4 +573,286 @@ export function handleResult(argv, ctx) {
   }
   ctx.out(`${out.join("\n")}\n`);
   return 0;
+}
+
+// --- review, adversarial-review ----------------------------------------------------------
+// A read-only job: agy gets the diff and may explore the repository with read-only
+// commands (the policy auto-approves those and denies everything else), so nothing waits
+// for Claude and the command can simply wait for the answer.
+
+const REVIEW_DEFAULT_SECONDS = 900;
+
+export function reviewBrief({ label, stat, diff, truncated, originalKiB, extra, adversarial }) {
+  const parts = [
+    "You are a senior software engineer giving a second-opinion code review.",
+    `Review the changes in this repository: ${label}. Review ONLY those changes; use the rest of the code as context.`,
+    "You may explore the repository with read-only commands (git diff, git log, git show, rg, cat, ls…) to check how the changed code is used. This is a read-only job: do not modify files, and do not run tests, builds or installers.",
+    "For each finding give: severity (P0 blocker / P1 major / P2 minor / P3 nit), file and line, what is wrong, why it matters, and a concrete fix.",
+    "Order findings by severity. If the changes look correct, say so explicitly and mention at most the few improvements that are genuinely worth it.",
+    "Write the review in Spanish unless the instructions below ask for another language."
+  ];
+  if (adversarial) {
+    parts.push(
+      "",
+      "Take an adversarial stance: assume the change is wrong until you have checked it. Look for ways to break it: edge cases, failure paths, races, security holes, and assumptions that do not hold. Report only what you can support with the code."
+    );
+  }
+  parts.push("", "## Diff stat / status", stat || "(none)", "");
+  if (extra) {
+    parts.push(adversarial ? "## Focus of the adversarial review" : "## Extra instructions from the user", extra, "");
+  }
+  if (truncated) {
+    parts.push(`NOTE: the diff below was truncated (original ${originalKiB} KiB). Use git diff to see the rest.`, "");
+  }
+  parts.push("## Diff", "```diff", diff, "```");
+  return parts.join("\n");
+}
+
+export async function handleReview(raw, ctx, { adversarial }) {
+  const { options, prompt: extra } = ctx.extractLeadingFlags(raw);
+  const repo = realPath(ensureGitRepository(process.cwd()));
+  const context = collectReviewContext(process.cwd(), { base: options.base ?? null });
+  if (!context.diff.trim()) {
+    throw new UsageError(`Nothing to review: the diff for ${context.label} is empty.`);
+  }
+  const cut = truncateToBudget(context.diff.trim(), DIFF_BUDGET_BYTES);
+  const stat = truncateToBudget(context.statText || "", 8 * 1024).text;
+  const brief = reviewBrief({
+    label: context.label,
+    stat,
+    diff: cut.text,
+    truncated: context.truncated || cut.truncated,
+    originalKiB: Math.ceil(Math.max(context.originalBytes ?? 0, cut.originalBytes) / 1024),
+    extra,
+    adversarial
+  });
+
+  const fallback = agyDefaultModel();
+  const model = options.model ?? fallback.model;
+  const effort = options.effort ?? (options.model ? null : fallback.effort);
+  const problem = quotaProblem(readUsage(ctx.agyBinary), model, DEFAULTS.minQuota);
+  if (problem) {
+    ctx.out(`[agy-companion] review not started — agy quota too low: ${problem}\n`);
+    return 3;
+  }
+  const maxSeconds = seconds(options.timeout, "--timeout", { min: 30, max: 3600 }) ?? REVIEW_DEFAULT_SECONDS;
+  const job = createJob({
+    cwd: repo,
+    roots: [repo],
+    approve: "read-only",
+    model,
+    effort,
+    brief,
+    systemAppend: systemAppend({ roots: [repo], approve: "read-only" }),
+    maxSeconds,
+    idleSeconds: 5,
+    askTimeoutSeconds: 5,
+    agyCommand: ctx.agyCommand,
+    kind: adversarial ? "adversarial-review" : "review"
+  });
+  spawnBroker(job);
+  const started = Date.now();
+  let current = await settle(job.id);
+  while (!["idle", ...FINAL].includes(current.status) && brokerAlive(current)) {
+    await sleep(ctx.pollMs ?? 1000);
+    current = loadJob(job.id);
+  }
+  if (current.status === "idle") {
+    writeControl(job.dir, "close");
+  }
+
+  const report = readJson(path.join(job.dir, "report.json")) ?? { turns: [], permissions: [] };
+  const text = report.turns.map((t) => t.text?.trim()).filter(Boolean).join("\n\n");
+  ctx.out(`${text || "(agy returned no review)"}\n`);
+  const denied = report.permissions.filter((p) => p.action === "deny").length;
+  const status = current.status === "idle" ? "done" : effectiveStatus(current);
+  const applied = current.applied ? Object.values(current.applied).join(" ") : model ?? "agy default";
+  const trailer = [`${adversarial ? "adversarial review" : "review"} ${status}`, applied, `${Math.round((Date.now() - started) / 1000)}s`, `job ${job.id}`];
+  if (denied) {
+    trailer.push(`${denied} action(s) denied by the read-only policy`);
+  }
+  ctx.out(`\n[agy-companion] ${trailer.join(" · ")}\n`);
+  if (current.error) {
+    ctx.out(`[agy-companion] error: ${current.error}\n`);
+  }
+  return status === "done" ? 0 : 1;
+}
+
+// --- session-end (hook) ------------------------------------------------------------------
+// Claude Code's SessionEnd hook: stop the jobs this session started. A running job is
+// cancelled (nobody is left to approve its requests); an idle one is closed.
+
+export function handleSessionEnd(argv, ctx) {
+  let input = {};
+  if (!process.stdin.isTTY) {
+    try {
+      input = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+    } catch {
+      input = {};
+    }
+  }
+  const session = input.session_id ?? process.env.CLAUDE_CODE_SESSION_ID;
+  if (!session) {
+    return 0;
+  }
+  for (const job of listJobs()) {
+    if (job.claudeSession !== session || !brokerAlive(job)) {
+      continue;
+    }
+    const action = effectiveStatus(job) === "idle" ? "close" : "cancel";
+    writeControl(job.dir, action);
+    appendEvent(job.dir, { type: "control", action: `${action} (Claude session ended: ${input.reason ?? "?"})` });
+    if (action === "cancel") {
+      try {
+        process.kill(job.brokerPid, "SIGTERM");
+      } catch {
+        // the control file is enough
+      }
+    }
+    ctx.out(`[agy-companion] ${action === "close" ? "closed" : "cancelled"} job ${job.id}\n`);
+  }
+  return 0;
+}
+
+// --- setup, link -------------------------------------------------------------------------
+
+const LINK_MARKER = "Written by /agy:setup";
+
+function linkDir() {
+  return process.env.AGY_COMPANION_BIN_DIR || path.join(os.homedir(), ".local", "bin");
+}
+
+export function wrapperText(companionPath) {
+  return [
+    "#!/bin/sh",
+    `# ${LINK_MARKER} (agy plugin for Claude Code): a fixed name for the companion script.`,
+    "# The plugin refreshes it at session start when its install path changes.",
+    `exec node "${companionPath}" "$@"`,
+    ""
+  ].join("\n");
+}
+
+// Writes ~/.local/bin/agy-companion. With onlyRefresh, touches it only if it exists, is
+// ours, and points somewhere else (the SessionStart hook uses that after plugin updates).
+export function writeLink(companionPath, { onlyRefresh = false } = {}) {
+  const file = path.join(linkDir(), "agy-companion");
+  const wanted = wrapperText(companionPath);
+  let current = null;
+  try {
+    current = fs.readFileSync(file, "utf8");
+  } catch {
+    current = null;
+  }
+  if (current === wanted) {
+    return { file, state: "ok" };
+  }
+  if (current !== null && !current.includes(LINK_MARKER)) {
+    return { file, state: "foreign" };
+  }
+  if (onlyRefresh && current === null) {
+    return { file, state: "absent" };
+  }
+  if (!fs.existsSync(path.dirname(file))) {
+    return { file, state: "no-dir" };
+  }
+  fs.writeFileSync(file, wanted, { mode: 0o755 });
+  fs.chmodSync(file, 0o755);
+  return { file, state: current === null ? "created" : "updated" };
+}
+
+export function handleLink(argv, ctx) {
+  const { values } = parse(argv, { quiet: { type: "boolean" }, "only-refresh": { type: "boolean" } });
+  const r = writeLink(ctx.companionPath, { onlyRefresh: values["only-refresh"] });
+  if (!values.quiet) {
+    ctx.out(`${r.file}: ${r.state}\n`);
+  }
+  return 0;
+}
+
+async function acpHandshake(agyBinary, timeoutMs = 20_000) {
+  const child = spawn(agyBinary, ["acp"], { stdio: ["pipe", "pipe", "ignore"] });
+  const conn = new AcpConnection(child.stdout, child.stdin);
+  const failed = new Promise((_, reject) => child.on("error", reject));
+  const timer = new Promise((_, reject) => setTimeout(() => reject(new Error(`no answer in ${timeoutMs / 1000}s`)), timeoutMs).unref());
+  try {
+    return await Promise.race([
+      conn.request("initialize", { protocolVersion: 1, clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }),
+      failed,
+      timer
+    ]);
+  } finally {
+    try {
+      child.stdin.end();
+    } catch {
+      // gone
+    }
+    setTimeout(() => child.kill("SIGKILL"), 1000).unref();
+  }
+}
+
+export async function handleSetup(argv, ctx) {
+  const { values } = parse(argv, { "no-link": { type: "boolean" } });
+  const lines = ["# agy plugin setup check", ""];
+  let healthy = true;
+
+  const availability = binaryAvailable(ctx.agyBinary);
+  if (!availability.available) {
+    lines.push(`- Binary: NOT AVAILABLE (${availability.detail}). Looked in: ${ctx.agyLookupTrace}.`);
+    lines.push("  Install the Antigravity CLI (usually ~/.local/bin/agy), or point AGY_BIN at it.");
+    ctx.out(`${lines.join("\n")}\n`);
+    return 1;
+  }
+  lines.push(`- Binary: ${ctx.agyBinary} (${availability.detail.split("\n")[0]}) — OK`);
+
+  // `agy usage` needs a valid login and costs no quota: it is the auth check.
+  try {
+    const groups = readUsage(ctx.agyBinary);
+    lines.push("- Login: OK (agy usage answered)");
+    for (const g of groups) {
+      const buckets = g.buckets.map((b) => `${b.name.replace(" Limit Remaining", "")} ${b.remaining}%`).join(", ");
+      lines.push(`  ${g.name}: ${buckets}`);
+    }
+  } catch (error) {
+    healthy = false;
+    lines.push(`- Login: FAILED (${error.message})`);
+    lines.push("  Likely not logged in: run `agy` once in a real terminal (outside Claude Code) and complete the Google login, then run /agy:setup again.");
+  }
+
+  try {
+    const init = await acpHandshake(ctx.agyBinary);
+    const load = init?.agentCapabilities?.loadSession ? "resume supported" : "no resume";
+    lines.push(`- ACP (agy acp): OK, protocol ${init?.protocolVersion ?? "?"}, ${load}`);
+  } catch (error) {
+    healthy = false;
+    lines.push(`- ACP (agy acp): FAILED (${error.message}) — exec and the reviews need it; update agy.`);
+  }
+
+  const fallback = agyDefaultModel();
+  lines.push(`- Default model (agy's settings): ${[fallback.model, fallback.effort].filter(Boolean).join(", ") || "not set — agy picks"}`);
+
+  if (!values["no-link"]) {
+    const r = writeLink(ctx.companionPath);
+    const said = {
+      ok: "up to date",
+      created: "created",
+      updated: "updated to this install",
+      foreign: "NOT touched: a file with that name exists and was not written by this plugin",
+      "no-dir": "NOT created: the folder does not exist"
+    }[r.state];
+    lines.push(`- Command link ${r.file}: ${said}`);
+    const onPath = (process.env.PATH ?? "").split(path.delimiter).includes(path.dirname(r.file));
+    if (["ok", "created", "updated"].includes(r.state) && !onPath) {
+      lines.push(`  ${path.dirname(r.file)} is not on PATH: call it by its full path.`);
+    }
+  }
+
+  const hooks = readJson(path.join(os.homedir(), ".gemini", "config", "hooks.json"));
+  const preToolUse = hooks?.hooks?.PreToolUse?.length ?? hooks?.PreToolUse?.length ?? 0;
+  lines.push(preToolUse
+    ? `- agy PreToolUse hooks: ${preToolUse} configured — a firewall hook can enforce each job's alcance.json (see README)`
+    : "- agy PreToolUse hooks: none — the broker's policy is the only check on the edits agy makes without asking");
+
+  lines.push("", healthy ? "Ready. Delegate with exec (see the agy-ejecutor skill), review with /agy:review." : "Fix the items above, then run /agy:setup again.");
+  ctx.out(`${lines.join("\n")}\n`);
+  return healthy ? 0 : 1;
 }

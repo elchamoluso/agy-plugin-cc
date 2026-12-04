@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -9,11 +9,12 @@ import { COMPANION, FAKE_AGY, fakeLog, scenario, tmpDir, waitFor } from "./helpe
 
 const base = tmpDir("agy-companion-");
 
-function companion(args, env) {
+function companion(args, env, { cwd, input } = {}) {
   return new Promise((resolve) => {
-    execFile(process.execPath, [COMPANION, ...args], { env: { ...process.env, ...env }, timeout: 60_000 }, (error, stdout, stderr) => {
+    const child = execFile(process.execPath, [COMPANION, ...args], { env: { ...process.env, ...env }, cwd, timeout: 60_000 }, (error, stdout, stderr) => {
       resolve({ code: error ? error.code ?? 1 : 0, stdout, stderr });
     });
+    child.stdin.end(input ?? "");
   });
 }
 

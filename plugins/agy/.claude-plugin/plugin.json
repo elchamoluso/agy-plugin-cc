@@ -1,7 +1,7 @@
 {
   "name": "agy",
-  "version": "0.2.0",
-  "description": "Use Google's Antigravity CLI (agy) from Claude Code: ask Gemini, delegate tasks, get second-opinion code reviews.",
+  "version": "1.0.0",
+  "description": "Use Google's Antigravity CLI (agy) from Claude Code: delegate supervised jobs over ACP (Claude approves each risky action), get read-only and adversarial code reviews, ask Gemini.",
   "author": {
     "name": "Jesús M. Ferreira"
   }

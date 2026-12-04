@@ -5,13 +5,13 @@
   },
   "metadata": {
     "description": "Google tooling for Claude Code: the Antigravity CLI bridge, Workspace skills, and Google's MCP servers split into small opt-in bundles.",
-    "version": "0.4.0"
+    "version": "0.5.0"
   },
   "plugins": [
     {
       "name": "agy",
-      "description": "Use Google's Antigravity CLI (agy) from Claude Code: ask Gemini, delegate tasks, get second-opinion code reviews.",
-      "version": "0.2.0",
+      "description": "Use Google's Antigravity CLI (agy) from Claude Code: delegate supervised jobs over ACP (Claude approves each risky action), get read-only and adversarial code reviews, ask Gemini.",
+      "version": "1.0.0",
       "author": {
         "name": "Jesús M. Ferreira"
       },

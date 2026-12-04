@@ -1,19 +1,21 @@
 #!/usr/bin/env node
-// agy-companion — headless bridge between Claude Code and Google's Antigravity CLI (agy).
-// Pattern adapted from openai/codex-plugin-cc (Apache-2.0), with the codex app-server
-// transport replaced by one-shot `agy --print=…` spawns: agy has no persistent runtime,
-// so every call is a fresh process and continuity comes from --conversation. Results are
-// read via --output-format=json, which carries the conversation id and token usage;
-// pre-1.1.10 builds that only emit plain text still work through a fallback path.
+// agy-companion — bridge between Claude Code and Google's Antigravity CLI (agy).
+// Pattern adapted from openai/codex-plugin-cc (Apache-2.0). Two transports:
+// - ask / continue: one-shot `agy --print=…` spawns, no tools; continuity comes from
+//   --conversation, results from --output-format=json.
+// - exec, review, adversarial-review and the job commands: `agy acp` (Agent Client
+//   Protocol) driven by a background broker, so Claude can approve or deny each action
+//   (see lib/broker.mjs, lib/policy.mjs, lib/job-commands.mjs).
 
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-import { binaryAvailable, runCommand, terminateProcessTree, killProcessTree } from "./lib/process.mjs";
-import { collectReviewContext, truncateToBudget, stateKey, DIFF_BUDGET_BYTES } from "./lib/git.mjs";
+import { runCommand, terminateProcessTree, killProcessTree } from "./lib/process.mjs";
+import { stateKey } from "./lib/git.mjs";
 import {
   UsageError,
   handleApprove,
@@ -23,15 +25,18 @@ import {
   handleDeny,
   handleExec,
   handleResult,
+  handleReview,
+  handleSessionEnd,
+  handleSetup,
+  handleLink,
   handleStatus,
   handleUsage,
   handleWait
 } from "./lib/job-commands.mjs";
 
-// agy accepts both canonical slugs (`gemini-3.1-pro-high`, what `agy models` prints) and
-// display labels (`Gemini 3.1 Pro (High)`). We speak slugs: no spaces, no quoting hazard,
-// and they match what the CLI itself lists.
-const DEFAULT_MODEL = "gemini-3.1-pro-high";
+// agy accepts both canonical slugs (what `agy models` prints) and display labels. We speak
+// slugs: no spaces, no quoting hazard. Without --model, agy's own default (its settings)
+// is used: hard-coding one here went stale when agy's model line changed.
 const MODEL_ALIASES = new Map([
   ["pro", "gemini-3.1-pro-high"],
   ["pro-high", "gemini-3.1-pro-high"],
@@ -58,7 +63,13 @@ const EFFORT_SUFFIX = /-(low|medium|high)$/;
 const NO_EFFORT_MODELS = new Set(["claude-sonnet-4-6", "claude-opus-4-6-thinking"]);
 
 function resolveModel(value, effort) {
-  const model = value ? MODEL_ALIASES.get(value.toLowerCase()) ?? value : DEFAULT_MODEL;
+  if (!value) {
+    if (effort) {
+      throw new Error("--effort needs --model here (it rewrites the model slug's effort suffix)");
+    }
+    return null;
+  }
+  const model = MODEL_ALIASES.get(value.toLowerCase()) ?? value;
   if (!effort) {
     return model;
   }
@@ -77,7 +88,6 @@ const DEFAULT_TIMEOUT_SECONDS = 420;
 const WATCHDOG_GRACE_SECONDS = 30;
 // Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN); the prompt is one token.
 const MAX_PROMPT_BYTES = 120 * 1024;
-const TOKEN_FILE = path.join(os.homedir(), ".gemini", "antigravity-cli", "antigravity-oauth-token");
 
 // agy normally lives in ~/.local/bin, which is absent from the PATH of non-login
 // shells — the ones a GUI-launched Claude Code inherits. Resolve it explicitly so a
@@ -247,16 +257,15 @@ function recallConversation() {
 // swallowed as its value. Never goes through a shell.
 // ---------------------------------------------------------------------------
 
-function buildAgyArgs({ prompt, model, skipPermissions, conversationId, timeoutSeconds }) {
+function buildAgyArgs({ prompt, model, conversationId, timeoutSeconds }) {
   const args = [];
-  if (skipPermissions) {
-    args.push("--dangerously-skip-permissions");
-  }
   if (conversationId) {
     args.push(`--conversation=${conversationId}`);
   }
   args.push("--output-format=json");
-  args.push(`--model=${model}`);
+  if (model) {
+    args.push(`--model=${model}`);
+  }
   args.push(`--print-timeout=${timeoutSeconds}s`);
   args.push(`--print=${prompt}`);
   return args;
@@ -306,7 +315,7 @@ function runAgy(agyArgs, timeoutSeconds) {
     let settled = false;
 
     // If Claude Code tears this node process down (SIGTERM/SIGINT), take the detached
-    // agy process group with us — especially important for exec runs with permissions.
+    // agy process group with us.
     const onSignal = () => {
       terminateProcessTree(child.pid);
       setTimeout(() => killProcessTree(child.pid), 5_000).unref();
@@ -342,9 +351,9 @@ function runAgy(agyArgs, timeoutSeconds) {
   });
 }
 
-async function executePrompt({ prompt, options, skipPermissions, conversationId }) {
+async function executePrompt({ prompt, options, conversationId }) {
   if (!prompt) {
-    throw new Error("Empty prompt. Usage: [--model <alias>] [--effort <low|medium|high>] [--timeout <s>] <prompt text> — aliases: pro, pro-low, flash, flash-high, flash-low, flash-3.5, sonnet, opus, gpt-oss");
+    throw new Error("Empty prompt. Usage: [--model <alias>] [--effort <low|medium|high>] [--timeout <s>] <prompt text>");
   }
   if (Buffer.byteLength(prompt, "utf8") > MAX_PROMPT_BYTES) {
     throw new Error(`Prompt exceeds ${Math.floor(MAX_PROMPT_BYTES / 1024)} KiB (Linux argv limit). Shorten it.`);
@@ -354,7 +363,7 @@ async function executePrompt({ prompt, options, skipPermissions, conversationId 
   const timeoutSeconds = parseTimeout(options);
 
   const result = await runAgy(
-    buildAgyArgs({ prompt, model, skipPermissions, conversationId, timeoutSeconds }),
+    buildAgyArgs({ prompt, model, conversationId, timeoutSeconds }),
     timeoutSeconds
   );
 
@@ -416,7 +425,7 @@ async function executePrompt({ prompt, options, skipPermissions, conversationId 
   const exitCode = failed ? result.code || 1 : 0;
   const trailerParts = [
     `exit ${exitCode}`,
-    `model "${model}"`,
+    `model "${model ?? "agy default"}"`,
     `${result.elapsedSeconds.toFixed(1)}s`,
     activeConversation ? `conversation ${activeConversation}` : "conversation unknown"
   ];
@@ -434,10 +443,7 @@ async function executePrompt({ prompt, options, skipPermissions, conversationId 
     process.stdout.write(`[agy-companion] warning: ${stateWarning}\n`);
   }
   if (activeConversation && !failed) {
-    const hint = skipPermissions
-      ? "follow up with /agy:continue (Q&A only — tool permissions are NOT carried over; use /agy:exec again for more changes)"
-      : "follow up in the same agy conversation with /agy:continue <prompt>";
-    process.stdout.write(`[agy-companion] ${hint}\n`);
+    process.stdout.write("[agy-companion] follow up in the same agy conversation with /agy:continue <prompt>\n");
   }
 
   if (failed) {
@@ -449,9 +455,9 @@ async function executePrompt({ prompt, options, skipPermissions, conversationId 
 // Subcommands
 // ---------------------------------------------------------------------------
 
-async function handleAsk(raw, { skipPermissions } = {}) {
+async function handleAsk(raw) {
   const { options, prompt } = extractLeadingFlags(raw);
-  await executePrompt({ prompt, options, skipPermissions: Boolean(skipPermissions), conversationId: options.conversation ?? null });
+  await executePrompt({ prompt, options, conversationId: options.conversation ?? null });
 }
 
 async function handleContinue(raw) {
@@ -466,68 +472,7 @@ async function handleContinue(raw) {
   if (options.model === undefined && recalled?.model && conversationId === recalled.conversationId) {
     options.model = recalled.model;
   }
-  await executePrompt({ prompt, options, skipPermissions: false, conversationId });
-}
-
-const STAT_BUDGET_BYTES = 8 * 1024;
-
-async function handleReview(raw) {
-  const { options, prompt: extraInstructions } = extractLeadingFlags(raw);
-  const context = collectReviewContext(process.cwd(), { base: options.base ?? null });
-
-  if (!context.diff.trim()) {
-    fail(`Nothing to review: the diff for ${context.label} is empty.`);
-  }
-
-  // Everything below travels as ONE argv token, so the whole prompt must stay under
-  // MAX_PROMPT_BYTES: cap the stat/status listing, then give the diff whatever
-  // headroom remains (huge changesets shrink the diff instead of aborting).
-  const stat = truncateToBudget(context.statText || "(none)", STAT_BUDGET_BYTES);
-  const statBlock = stat.truncated
-    ? `${stat.text}\n… (status listing truncated, ${Math.ceil(stat.originalBytes / 1024)} KiB total)`
-    : stat.text;
-
-  const headerParts = [
-    "You are a senior software engineer giving a second-opinion code review.",
-    "Review ONLY the changes in the diff below. Do not invent issues outside the diff.",
-    "For each finding give: severity (P0 blocker / P1 major / P2 minor / P3 nit), file and line from the diff headers, what is wrong, why it matters, and a concrete fix.",
-    "Order findings by severity. If the changes look correct, say so explicitly and mention at most the few improvements that are genuinely worth it.",
-    "Write the review in Spanish unless the extra instructions below request another language.",
-    "",
-    `Repository context: reviewing ${context.label}.`,
-    "",
-    "## Diff stat / status",
-    statBlock,
-    ""
-  ];
-  if (extraInstructions) {
-    headerParts.push("## Extra instructions from the user", extraInstructions, "");
-  }
-
-  const headerBytes = Buffer.byteLength(headerParts.join("\n"), "utf8");
-  const diffHeadroom = MAX_PROMPT_BYTES - headerBytes - 2048;
-  if (diffHeadroom < 8 * 1024) {
-    fail("The review prompt has no room left for the diff — shorten the extra instructions.");
-  }
-  const diffBudget = Math.min(DIFF_BUDGET_BYTES, diffHeadroom);
-  const diffCut = truncateToBudget(context.diff.trim(), diffBudget);
-  const truncated = context.truncated || diffCut.truncated;
-  const originalKiB = Math.ceil(Math.max(context.originalBytes, diffCut.originalBytes) / 1024);
-
-  const promptParts = [...headerParts];
-  if (truncated) {
-    promptParts.push(
-      `NOTE: the diff was truncated to ~${Math.floor(diffBudget / 1024)} KiB (original ${originalKiB} KiB). Judge only what is present.`,
-      ""
-    );
-  }
-  promptParts.push("## Diff", "```diff", diffCut.text, "```");
-
-  if (truncated) {
-    process.stdout.write(`[agy-companion] diff truncated to ${Math.floor(diffBudget / 1024)} KiB of ${originalKiB} KiB — findings may be incomplete\n\n`);
-  }
-
-  await executePrompt({ prompt: promptParts.join("\n"), options, skipPermissions: false, conversationId: null });
+  await executePrompt({ prompt, options, conversationId });
 }
 
 function handleModels() {
@@ -543,8 +488,8 @@ function handleModels() {
     process.stdout.write(result.stderr);
     process.exit(result.status || 1);
   }
-  process.stdout.write(`\nDefault model used by this plugin: ${DEFAULT_MODEL}\n`);
-  process.stdout.write("Override per call with --model <alias>. Aliases:\n");
+  process.stdout.write("\nWithout --model, the plugin uses agy's own default (the model chosen in agy's settings).\n");
+  process.stdout.write("Override per call with --model <alias or slug>. Aliases for ask/continue:\n");
   for (const [alias, slug] of MODEL_ALIASES) {
     process.stdout.write(`  ${alias.padEnd(16)} → ${slug}\n`);
   }
@@ -552,66 +497,6 @@ function handleModels() {
     "\n--effort <low|medium|high> rewrites the slug's effort suffix (--model pro --effort low\n" +
       `→ gemini-3.1-pro-low). Not available for: ${[...NO_EFFORT_MODELS].join(", ")}.\n`
   );
-}
-
-async function handleSetup() {
-  const lines = ["# agy plugin setup check", ""];
-  let healthy = true;
-
-  const availability = binaryAvailable(resolveAgyBinary());
-  if (availability.available) {
-    lines.push(`- Binary: agy ${availability.detail} — OK`);
-  } else {
-    healthy = false;
-    lines.push(`- Binary: NOT AVAILABLE (${availability.detail})`);
-    lines.push("  Install the Antigravity CLI and ensure it is on PATH (usually ~/.local/bin/agy).");
-  }
-
-  // The token file is informational only: agy ≥1.1 on macOS keeps auth state elsewhere
-  // (jetski_state.pbtxt / Keychain), so its absence must not block the smoke test — the
-  // smoke test is the authoritative auth check.
-  let tokenFilePresent = false;
-  if (fs.existsSync(TOKEN_FILE)) {
-    tokenFilePresent = true;
-    try {
-      const token = JSON.parse(fs.readFileSync(TOKEN_FILE, "utf8"));
-      const expiry = token?.token?.expiry ? new Date(token.token.expiry) : null;
-      const fresh = expiry && expiry.getTime() > Date.now();
-      lines.push(`- Auth token: present (method: ${token.auth_method ?? "unknown"}, access token ${fresh ? "fresh" : "expired — agy auto-refreshes on next run"})`);
-    } catch {
-      lines.push("- Auth token: present but unreadable — run agy interactively once to re-login if the smoke test fails");
-    }
-  } else {
-    lines.push("- Auth token file: not found (can be normal — e.g. on macOS agy keeps auth state elsewhere). The smoke test below is the real auth check.");
-  }
-
-  if (healthy) {
-    lines.push("- Smoke test: running…");
-    process.stdout.write(`${lines.join("\n")}\n`);
-    lines.length = 0;
-    const result = await runAgy(
-      buildAgyArgs({ prompt: "Reply with exactly: OK", model: DEFAULT_MODEL, skipPermissions: false, conversationId: null, timeoutSeconds: 90 }),
-      90
-    );
-    if (!result.error && !result.timedOut && result.code === 0 && result.stdout.trim().includes("OK")) {
-      lines.push(`- Smoke test: PASSED in ${result.elapsedSeconds.toFixed(1)}s (model "${DEFAULT_MODEL}")`);
-      lines.push("", "agy plugin is ready. Try /agy:ask, /agy:review or /agy:exec.");
-    } else {
-      healthy = false;
-      const detail = result.error?.message ?? (result.timedOut ? "timed out" : `exit ${result.code}: ${(result.stderr || result.stdout).trim().slice(0, 400)}`);
-      lines.push(`- Smoke test: FAILED (${detail})`);
-      if (tokenFilePresent) {
-        lines.push("  If this mentions an expired or revoked token, run `agy` interactively once to re-authenticate.");
-      } else {
-        lines.push("  Likely not logged in on this machine: run `agy` interactively once (real terminal outside Claude Code; on macOS: open -a Terminal \"$(command -v agy)\") and complete the Google login, then re-run /agy:setup.");
-      }
-    }
-  } else {
-    lines.push("", "Fix the items above, then run /agy:setup again.");
-  }
-
-  process.stdout.write(`${lines.join("\n")}\n`);
-  process.exit(healthy ? 0 : 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -630,7 +515,14 @@ const raw = rest.join(" ");
 // contract of their slash commands.
 function jobContext() {
   const agy = resolveAgyBinary();
-  return { agyBinary: agy, agyCommand: [agy], out: (text) => process.stdout.write(text) };
+  return {
+    agyBinary: agy,
+    agyCommand: [agy],
+    agyLookupTrace: agyLookupTrace(),
+    companionPath: fileURLToPath(import.meta.url),
+    extractLeadingFlags,
+    out: (text) => process.stdout.write(text)
+  };
 }
 const JOB_COMMANDS = {
   exec: handleExec,
@@ -642,7 +534,12 @@ const JOB_COMMANDS = {
   cancel: handleCancel,
   close: handleClose,
   result: handleResult,
-  usage: handleUsage
+  usage: handleUsage,
+  review: (argv, ctx) => handleReview(argv.join(" "), ctx, { adversarial: false }),
+  "adversarial-review": (argv, ctx) => handleReview(argv.join(" "), ctx, { adversarial: true }),
+  setup: handleSetup,
+  link: handleLink,
+  "session-end": handleSessionEnd
 };
 const isJobContinue = subcommand === "continue" && rest.some((a) => a === "--job" || a.startsWith("--job="));
 
@@ -659,17 +556,11 @@ try {
     case "continue":
       await handleContinue(raw);
       break;
-    case "review":
-      await handleReview(raw);
-      break;
     case "models":
       handleModels();
       break;
-    case "setup":
-      await handleSetup();
-      break;
     default:
-      fail(`Unknown subcommand "${subcommand ?? ""}". Expected: ask | continue | review | models | setup | exec | jobs | status | wait | approve | deny | cancel | close | result | usage`);
+      fail(`Unknown subcommand "${subcommand ?? ""}". Expected: ask | continue | models | setup | usage | exec | jobs | status | wait | approve | deny | cancel | close | result | review | adversarial-review`);
   }
 } catch (error) {
   fail(error?.message ?? String(error), error instanceof UsageError ? 2 : 1);

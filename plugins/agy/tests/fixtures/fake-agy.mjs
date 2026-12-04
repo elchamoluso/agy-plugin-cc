@@ -14,6 +14,14 @@ const scenario = JSON.parse(fs.readFileSync(process.env.FAKE_AGY_SCENARIO, "utf8
 const logFile = process.env.FAKE_AGY_LOG;
 const log = (entry) => logFile && fs.appendFileSync(logFile, `${JSON.stringify(entry)}\n`);
 log({ argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid });
+if (process.argv[2] === "--version") {
+  process.stdout.write("fake-agy 1.5.24\n");
+  process.exit(0);
+}
+if (process.argv.some((a) => a.startsWith("--print="))) {
+  process.stdout.write(JSON.stringify({ conversation_id: "conv-1", status: "SUCCESS", response: "fake answer", usage: { total_tokens: 10 }, num_turns: 1 }));
+  process.exit(0);
+}
 if (process.argv[2] === "usage") {
   const fraction = scenario.quota ?? 0.9;
   process.stdout.write(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [
