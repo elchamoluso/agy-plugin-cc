@@ -1,0 +1,304 @@
+// On-disk state of delegated jobs, one folder each under <data>/jobs/<id>/:
+//
+//   job.json       status and settings (written by the broker only, after creation)
+//   brief.md       the brief Claude wrote          system.md   rules appended to agy's system prompt
+//   alcance.json   the job's scope, for an optional PreToolUse firewall hook (see README)
+//   events.jsonl   what happened, one line each    report.json  turns, tools, permissions
+//   pending/<n>.json    approvals the broker is waiting for
+//   decisions/<n>.json  Claude's answers (written by the companion)
+//   inbox/<t>.json      follow-up messages for agy (written by the companion)
+//   control.json        "cancel" or "close" (written by the companion)
+//   agy.log, agy-stderr.txt, broker.log
+//
+// Every write is atomic (temp file + rename), so a reader never sees half a file.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+export const ACTIVE = new Set(["starting", "working", "waiting"]);
+export const FINAL = new Set(["done", "cancelled", "failed", "timeout"]);
+// The firewall contract (alcance.json) predates this plugin and speaks Spanish.
+export const SCOPE_MODES = { commands: "ordenes", all: "todo", "read-only": "solo-lectura" };
+
+export function dataRoot() {
+  return process.env.AGY_PLUGIN_DATA || path.join(os.homedir(), ".cache", "agy-plugin");
+}
+
+export function jobsRoot() {
+  return path.join(dataRoot(), "jobs");
+}
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/;
+
+export function jobDir(idOrDir) {
+  if (path.isAbsolute(idOrDir)) {
+    return idOrDir;
+  }
+  if (!ID.test(idOrDir)) {
+    throw new Error(`Invalid job id "${idOrDir}"`);
+  }
+  return path.join(jobsRoot(), idOrDir);
+}
+
+export function newJobId(now = new Date()) {
+  const stamp = now.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+  return `${stamp}-${crypto.randomBytes(2).toString("hex")}`;
+}
+
+export function writeJson(file, data) {
+  writeText(file, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+export function writeText(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+}
+
+export function readJson(file, fallback = null) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return fallback;
+  }
+}
+
+export function readText(file, fallback = "") {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return fallback;
+  }
+}
+
+// spec: { cwd, roots, approve, model, effort, brief, systemAppend, maxSeconds, idleSeconds,
+//         askTimeoutSeconds, agyCommand, id? }
+export function createJob(spec) {
+  const id = spec.id ?? newJobId();
+  const dir = jobDir(id);
+  if (fs.existsSync(dir)) {
+    throw new Error(`Job ${id} already exists`);
+  }
+  for (const sub of ["pending", "decisions", "inbox"]) {
+    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  }
+  const now = new Date().toISOString();
+  const job = {
+    id,
+    dir,
+    cwd: spec.cwd,
+    roots: spec.roots,
+    approve: spec.approve,
+    model: spec.model ?? null,
+    effort: spec.effort ?? null,
+    maxSeconds: spec.maxSeconds,
+    idleSeconds: spec.idleSeconds,
+    askTimeoutSeconds: spec.askTimeoutSeconds,
+    agyCommand: spec.agyCommand,
+    status: "starting",
+    turn: 0,
+    pending: 0,
+    sessionId: null,
+    brokerPid: null,
+    agyPid: null,
+    stopReason: null,
+    error: null,
+    createdAt: now,
+    updatedAt: now
+  };
+  writeText(path.join(dir, "brief.md"), spec.brief);
+  writeText(path.join(dir, "system.md"), spec.systemAppend ?? "");
+  writeJson(path.join(dir, "alcance.json"), {
+    trabajo: id,
+    raices: spec.roots,
+    aprobar: SCOPE_MODES[spec.approve],
+    tmp: spec.approve !== "read-only"
+  });
+  writeJson(path.join(dir, "job.json"), job);
+  return job;
+}
+
+export function loadJob(idOrDir) {
+  const dir = jobDir(idOrDir);
+  const job = readJson(path.join(dir, "job.json"));
+  if (!job) {
+    throw new Error(`No job ${idOrDir} (looked in ${dir})`);
+  }
+  return { ...job, dir };
+}
+
+export function saveJob(job) {
+  const next = { ...job, updatedAt: new Date().toISOString() };
+  writeJson(path.join(job.dir, "job.json"), next);
+  return next;
+}
+
+export function appendEvent(dir, event) {
+  fs.appendFileSync(path.join(dir, "events.jsonl"), `${JSON.stringify({ at: new Date().toISOString(), ...event })}\n`);
+}
+
+export function readEvents(dir, { tail = 0 } = {}) {
+  const lines = readText(path.join(dir, "events.jsonl")).split("\n").filter(Boolean);
+  const chosen = tail ? lines.slice(-tail) : lines;
+  return chosen.map((line) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      return { type: "garbage", line };
+    }
+  });
+}
+
+export function listJobs() {
+  let names = [];
+  try {
+    names = fs.readdirSync(jobsRoot());
+  } catch {
+    return [];
+  }
+  return names
+    .filter((name) => ID.test(name))
+    .map((name) => readJson(path.join(jobsRoot(), name, "job.json")))
+    .filter(Boolean)
+    .map((job) => ({ ...job, dir: path.join(jobsRoot(), job.id) }))
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+}
+
+function numbered(dir, sub) {
+  try {
+    return fs.readdirSync(path.join(dir, sub))
+      .map((f) => /^(\d+)\.json$/.exec(f))
+      .filter(Boolean)
+      .map((m) => Number(m[1]))
+      .sort((a, b) => a - b);
+  } catch {
+    return [];
+  }
+}
+
+export function lastRequestNumber(dir) {
+  const all = numbered(dir, "pending");
+  return all.length ? all[all.length - 1] : 0;
+}
+
+export function pendingRequests(dir) {
+  const decided = new Set(numbered(dir, "decisions"));
+  return numbered(dir, "pending")
+    .filter((n) => !decided.has(n))
+    .map((n) => readJson(path.join(dir, "pending", `${n}.json`)))
+    .filter(Boolean);
+}
+
+export function readDecision(dir, n) {
+  return readJson(path.join(dir, "decisions", `${n}.json`));
+}
+
+// decision: { decision: "allow"|"deny", reason?, by? }
+export function writeDecision(dir, n, decision) {
+  if (!fs.existsSync(path.join(dir, "pending", `${n}.json`))) {
+    throw new Error(`Job has no approval request #${n}`);
+  }
+  const file = path.join(dir, "decisions", `${n}.json`);
+  if (fs.existsSync(file)) {
+    throw new Error(`Approval request #${n} was already answered`);
+  }
+  // wx: whoever writes first wins, even if two answers race.
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify({ at: new Date().toISOString(), ...decision })}\n`);
+  try {
+    fs.linkSync(tmp, file);
+  } catch (error) {
+    if (error.code === "EEXIST") {
+      throw new Error(`Approval request #${n} was already answered`);
+    }
+    throw error;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+export function queueMessage(dir, text) {
+  const name = `${Date.now()}-${crypto.randomBytes(2).toString("hex")}.json`;
+  writeJson(path.join(dir, "inbox", name), { at: new Date().toISOString(), text });
+  return name;
+}
+
+export function hasMessages(dir) {
+  try {
+    return fs.readdirSync(path.join(dir, "inbox")).some((f) => f.endsWith(".json"));
+  } catch {
+    return false;
+  }
+}
+
+// The oldest queued message, removed from the inbox (or null).
+export function takeMessage(dir) {
+  let files = [];
+  try {
+    files = fs.readdirSync(path.join(dir, "inbox")).filter((f) => /^\d+-[0-9a-f]+\.json$/.test(f)).sort();
+  } catch {
+    return null;
+  }
+  for (const f of files) {
+    const file = path.join(dir, "inbox", f);
+    const message = readJson(file);
+    fs.rmSync(file, { force: true });
+    if (message?.text) {
+      return message.text;
+    }
+  }
+  return null;
+}
+
+export function writeControl(dir, action) {
+  writeJson(path.join(dir, "control.json"), { at: new Date().toISOString(), action });
+}
+
+export function takeControl(dir) {
+  const file = path.join(dir, "control.json");
+  const control = readJson(file);
+  if (control) {
+    fs.rmSync(file, { force: true });
+  }
+  return control?.action ?? null;
+}
+
+// Is pid alive and (where /proc exists) running something that mentions marker?
+export function processAlive(pid, marker) {
+  if (!Number.isInteger(pid) || pid <= 1) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code !== "EPERM") {
+      return false;
+    }
+  }
+  if (marker && fs.existsSync("/proc/self")) {
+    try {
+      return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(marker);
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function brokerAlive(job) {
+  return processAlive(job.brokerPid, job.dir);
+}
+
+// What the job is really doing: an "active" job whose broker died is "lost".
+export function effectiveStatus(job) {
+  if (job.status === "starting" && !job.brokerPid && Date.now() - Date.parse(job.createdAt) < 30_000) {
+    return "starting"; // the broker has not written its pid yet
+  }
+  if ((ACTIVE.has(job.status) || job.status === "idle") && !brokerAlive(job)) {
+    return job.status === "idle" ? "done" : "lost";
+  }
+  return job.status;
+}

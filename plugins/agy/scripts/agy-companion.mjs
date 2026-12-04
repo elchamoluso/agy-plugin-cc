@@ -14,6 +14,19 @@ import { spawn } from "node:child_process";
 
 import { binaryAvailable, runCommand, terminateProcessTree, killProcessTree } from "./lib/process.mjs";
 import { collectReviewContext, truncateToBudget, stateKey, DIFF_BUDGET_BYTES } from "./lib/git.mjs";
+import {
+  UsageError,
+  handleApprove,
+  handleCancel,
+  handleClose,
+  handleContinueJob,
+  handleDeny,
+  handleExec,
+  handleResult,
+  handleStatus,
+  handleUsage,
+  handleWait
+} from "./lib/job-commands.mjs";
 
 // agy accepts both canonical slugs (`gemini-3.1-pro-high`, what `agy models` prints) and
 // display labels (`Gemini 3.1 Pro (High)`). We speak slugs: no spaces, no quoting hazard,
@@ -613,13 +626,35 @@ function fail(message, code = 1) {
 const [, , subcommand, ...rest] = process.argv;
 const raw = rest.join(" ");
 
+// Delegated jobs (exec and friends) take real argv; ask/continue/review keep the raw-string
+// contract of their slash commands.
+function jobContext() {
+  const agy = resolveAgyBinary();
+  return { agyBinary: agy, agyCommand: [agy], out: (text) => process.stdout.write(text) };
+}
+const JOB_COMMANDS = {
+  exec: handleExec,
+  jobs: handleStatus,
+  status: handleStatus,
+  wait: handleWait,
+  approve: handleApprove,
+  deny: handleDeny,
+  cancel: handleCancel,
+  close: handleClose,
+  result: handleResult,
+  usage: handleUsage
+};
+const isJobContinue = subcommand === "continue" && rest.some((a) => a === "--job" || a.startsWith("--job="));
+
 try {
+  if (JOB_COMMANDS[subcommand] || isJobContinue) {
+    const handler = isJobContinue ? handleContinueJob : JOB_COMMANDS[subcommand];
+    const code = await handler(rest, jobContext());
+    process.exit(code ?? 0);
+  }
   switch (subcommand) {
     case "ask":
       await handleAsk(raw);
-      break;
-    case "exec":
-      await handleAsk(raw, { skipPermissions: true });
       break;
     case "continue":
       await handleContinue(raw);
@@ -634,8 +669,8 @@ try {
       await handleSetup();
       break;
     default:
-      fail(`Unknown subcommand "${subcommand ?? ""}". Expected: ask | exec | continue | review | models | setup`);
+      fail(`Unknown subcommand "${subcommand ?? ""}". Expected: ask | continue | review | models | setup | exec | jobs | status | wait | approve | deny | cancel | close | result | usage`);
   }
 } catch (error) {
-  fail(error?.message ?? String(error));
+  fail(error?.message ?? String(error), error instanceof UsageError ? 2 : 1);
 }
