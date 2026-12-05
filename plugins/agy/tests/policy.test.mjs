@@ -181,7 +181,7 @@ test("P0: ~/secrets behind cd, .., ./, globs, braces, symlinks and recursive sea
   fs.symlinkSync(path.join(home, "secrets"), path.join(repo, "s"));
   for (const line of [
     "cd ~ && cat secrets/token", "cd && cat secrets/x", "cat ../../secrets/token", "cat ~/./secrets/token", "cat ~/secrets*/token",
-    "cat ~/s?crets/t", "cat ~/{secrets,x}/token", "cat ~/[s]ecrets/t", "grep -r password ~", "rg pass /home", "cd ~ && rg pass",
+    "cat ~/s?crets/t", "cat ~/{secrets,x}/token", "cat ~/[s]ecrets/t", "grep -r password ~", `rg pass ${path.dirname(home)}`, "cd ~ && rg pass",
     "cat s/token", "git -C ~/secrets log", "cat --file=~/secrets/x", "D=~/secrets; ls"
   ]) {
     assert.equal(ro(line, line === "cat s/token" ? repo : path.join(home, "dev", "x")), "forbidden", line);

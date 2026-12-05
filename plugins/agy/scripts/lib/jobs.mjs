@@ -17,6 +17,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 
 export const ACTIVE = new Set(["starting", "working", "waiting"]);
 export const FINAL = new Set(["done", "cancelled", "failed", "timeout"]);
@@ -359,7 +360,20 @@ export function unlockBroker(dir) {
   }
 }
 
-// Is pid alive and (where /proc exists) running something that mentions marker?
+// The command line of pid: from /proc, or from ps where there is none (macOS). null if it cannot be read.
+function commandLine(pid) {
+  if (fs.existsSync("/proc/self")) {
+    try {
+      return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    } catch {
+      return null;
+    }
+  }
+  const ps = spawnSync("ps", ["-ww", "-o", "command=", "-p", String(pid)], { encoding: "utf8", timeout: 5_000 });
+  return ps.status === 0 ? ps.stdout : null;
+}
+
+// Is pid alive and running something that mentions marker (so a reused pid does not count)?
 export function processAlive(pid, marker) {
   if (!Number.isInteger(pid) || pid <= 1) {
     return false;
@@ -371,12 +385,8 @@ export function processAlive(pid, marker) {
       return false;
     }
   }
-  if (marker && fs.existsSync("/proc/self")) {
-    try {
-      return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(marker);
-    } catch {
-      return false;
-    }
+  if (marker) {
+    return commandLine(pid)?.includes(marker) ?? false;
   }
   return true;
 }

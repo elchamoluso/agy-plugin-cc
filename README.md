@@ -81,7 +81,8 @@ el plugin instalado, y los cambios se recogen en la sesión siguiente o con `/re
 
 `/agy:setup` no gasta cupo: comprueba el binario, valida la sesión con `agy usage`, verifica el
 protocolo ACP con un `initialize` (sin abrir sesión), muestra el modelo por defecto configurado en
-`agy` y cuenta los hooks `PreToolUse` configurados en `agy`. Además crea el comando `agy-companion`
+`agy`, cuenta los hooks `PreToolUse` configurados en `agy` y, si hay puerta (abajo, en Seguridad), dice si deja
+trabajar en la carpeta actual. Además crea el comando `agy-companion`
 en `~/.local/bin` (o en `$AGY_COMPANION_BIN_DIR`) sin pisar nunca un archivo ajeno que no haya
 escrito este plugin (`--no-link` para omitirlo). El hook `SessionStart` del plugin lo refresca
 automáticamente si cambia la ruta de instalación.
@@ -235,6 +236,16 @@ lectura; cualquier otra orden o edición se niega automáticamente sin molestar 
   `solo-lectura`) y `tmp` (`true`/`false`). Un hook `PreToolUse` configurado en `agy` puede actuar
   como cortafuegos propio leyendo ese archivo: lo localiza a partir del argumento
   `--log-file=<carpeta-del-trabajo>/agy.log` del proceso `agy`.
+- **Puerta opcional (`gate.json`)**: si existe `~/.config/agy-plugin/gate.json` (o
+  `$AGY_PLUGIN_CONFIG_DIR/gate.json`) con `{"command": ["/ruta/absoluta", "args", "fijos"]}`, el plugin ejecuta esa
+  orden, sin shell, con la carpeta y las raíces del trabajo añadidas, antes de `exec`, `continue --job`, las dos
+  revisiones, `ask` y `continue`. Si no sale con 0, no lanza nada y muestra su stderr como motivo. Sirve para lo que
+  un hook `PreToolUse` no ve: el diff de una revisión y el texto de una pregunta van a `agy` dentro del prompt, sin
+  pasar por ninguna herramienta. Con el archivo puesto, falla cerrado: un JSON roto, una orden que no es absoluta, que
+  no arranca o que tarda más de 30 s lo paran todo, y `/agy:setup` lo marca. Sin el archivo, nada cambia. El kit
+  `agentes-global` lo usa para las carpetas con las que `agy` no puede trabajar en una máquina (RGPD).
+- **Sin `/proc` (macOS)**: el plugin comprueba que un PID sigue siendo su broker o su `agy` con `ps`, así que un PID
+  reutilizado no cuenta como vivo.
 - **Limpieza al cerrar sesión (`SessionEnd`)**: el hook `SessionEnd` del plugin detiene
   automáticamente los trabajos que inició la sesión de Claude Code que termina (cancela los activos
   y cierra los que quedaron en `idle`).
@@ -303,12 +314,13 @@ También se aceptan slugs de familia directamente y, en trabajos ACP, los nombre
 | `AGY_PLUGIN_DATA` | Carpeta de estado (`conversations.json` y `jobs/`) | `~/.cache/agy-plugin` |
 | `AGY_SETTINGS_FILE` | Archivo de configuración donde se lee el modelo por defecto de `agy` | `~/.gemini/antigravity-cli/settings.json` |
 | `AGY_HOOKS_FILE` | Archivo de hooks de `agy` que inspecciona `/agy:setup` | `~/.gemini/config/hooks.json` |
+| `AGY_PLUGIN_CONFIG_DIR` | Carpeta de `gate.json`, la puerta opcional | `~/.config/agy-plugin` |
 | `AGY_COMPANION_BIN_DIR` | Carpeta donde `/agy:setup` crea el lanzador `agy-companion` | `~/.local/bin` |
 
 ### Pruebas
 
 ```bash
-node --test plugins/agy/tests/
+node --test plugins/agy/tests/*.test.mjs
 ```
 
 Sin dependencias externas ni acceso a red: la suite utiliza un `agy` falso en

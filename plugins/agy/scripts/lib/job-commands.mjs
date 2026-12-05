@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 import { AcpConnection } from "./acp.mjs";
+import { checkGate, enforceGate, gateFile } from "./gate.mjs";
 import { DIFF_BUDGET_BYTES, collectReviewContext, ensureGitRepository, truncateToBudget } from "./git.mjs";
 import { UsageError, resolveModelAlias } from "./models.mjs";
 import { binaryAvailable, runCommand } from "./process.mjs";
@@ -293,6 +294,7 @@ export async function handleExec(argv, ctx) {
     }
     return realPath(r);
   });
+  enforceGate([cwd, ...roots]);
   let brief = positionals.join(" ").trim();
   if (values["brief-file"]) {
     brief = fs.readFileSync(values["brief-file"], "utf8").trim();
@@ -554,6 +556,7 @@ export async function handleContinueJob(argv, ctx) {
   if (!job.sessionId) {
     throw new UsageError(`Job ${job.id} never opened an agy session; start a new one with exec`);
   }
+  enforceGate([job.cwd, ...(job.roots ?? [])]);
   const status = effectiveStatus(job);
   if (["starting", "working", "waiting"].includes(status)) {
     throw new UsageError(`Job ${job.id} is ${status}: wait until its turn ends (agy-companion wait ${job.id})`);
@@ -750,6 +753,7 @@ export async function handleReview(raw, ctx, { adversarial }) {
   const requestedModel = resolveModelAlias(options.model);
   checkEffort(options.effort);
   const repo = realPath(ensureGitRepository(process.cwd()));
+  enforceGate([realPath(process.cwd()), repo]); // the diff goes to agy inside the prompt: no tool would see it
   const context = collectReviewContext(process.cwd(), { base: options.base ?? null });
   if (!context.diff.trim()) {
     throw new UsageError(`Nothing to review: the diff for ${context.label} is empty.`);
@@ -1031,6 +1035,17 @@ export async function handleSetup(argv, ctx) {
     lines.push(`- ACP (agy acp): FAILED (${error.message}) — exec and the reviews need it; update agy.`);
   }
 
+  const gate = checkGate([realPath(process.cwd())]);
+  if (!gate.configured) {
+    lines.push("- Gate: none (no gate.json) — nothing is checked before work goes to agy");
+  } else if (!gate.command) {
+    healthy = false;
+    lines.push(`- Gate: BROKEN — ${gate.reason}. Every job, review and question is stopped until it is fixed.`);
+  } else {
+    lines.push(`- Gate (${gateFile()}): ${gate.command.join(" ")}`);
+    lines.push(gate.ok ? "  This folder: allowed" : `  This folder: STOPPED — ${oneLine(gate.reason, 300)}`);
+  }
+
   const fallback = agyDefaultModel();
   lines.push(`- Default model (agy's settings): ${[fallback.model, fallback.effort].filter(Boolean).join(", ") || "not set — agy picks"}`);
 
@@ -1054,7 +1069,7 @@ export async function handleSetup(argv, ctx) {
   lines.push(preToolUse
     ? `- agy PreToolUse hooks: ${preToolUse} configured — a firewall hook can enforce each job's alcance.json (see README)`
     : "- agy PreToolUse hooks: none — the broker's policy is the only check on the edits agy makes without asking");
-  if (preToolUse && !fs.existsSync("/proc/self")) {
+  if (preToolUse && !fs.existsSync("/proc/self") && process.platform !== "darwin") {
     lines.push("  No /proc on this system: a hook cannot tell which job a command belongs to, so it cannot apply alcance.json.");
   }
 

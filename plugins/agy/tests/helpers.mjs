@@ -11,6 +11,9 @@ export function tmpDir(prefix = "agy-test-") {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
+// The machine's own gate (~/.config/agy-plugin/gate.json) must not decide the tests: an empty folder of their own.
+process.env.AGY_PLUGIN_CONFIG_DIR = tmpDir("agy-config-");
+
 export function scenario(dir, data) {
   const file = path.join(dir, `scenario-${Math.random().toString(16).slice(2)}.json`);
   fs.writeFileSync(file, JSON.stringify(data));

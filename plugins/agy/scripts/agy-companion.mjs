@@ -15,6 +15,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { runCommand, terminateProcessTree, killProcessTree } from "./lib/process.mjs";
+import { enforceGate } from "./lib/gate.mjs";
 import { stateKey } from "./lib/git.mjs";
 import { MODEL_ALIASES, PRINT_EFFORTS, resolveModelAlias } from "./lib/models.mjs";
 import {
@@ -425,11 +426,13 @@ async function executePrompt({ prompt, options, conversationId }) {
 
 async function handleAsk(raw) {
   const { options, prompt } = extractLeadingFlags(raw);
+  enforceGate([process.cwd()]);
   await executePrompt({ prompt, options, conversationId: options.conversation ?? null });
 }
 
 async function handleContinue(raw) {
   const { options, prompt } = extractLeadingFlags(raw);
+  enforceGate([process.cwd()]);
   const recalled = recallConversation();
   const conversationId = options.conversation ?? recalled?.conversationId;
   if (!conversationId) {
