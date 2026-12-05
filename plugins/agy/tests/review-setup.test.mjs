@@ -51,7 +51,7 @@ test("review: a read-only job that explores, is denied writes, and prints agy's 
   const repo = repoWithChange();
   const env = environment([
     [
-      { tool: { id: "t1", title: "git diff", kind: "execute", rawInput: { CommandLine: "git diff --no-ext-diff --no-textconv" } }, permission: true },
+      { tool: { id: "t1", title: "git log", kind: "execute", rawInput: { CommandLine: "git log -p --no-ext-diff --no-textconv -3" } }, permission: true },
       { tool: { id: "t2", title: "Edit app.js", kind: "edit", rawInput: { Path: path.join(repo, "app.js") } }, permission: true }
     ],
     [{ say: "Revisión: P2 app.js:1 — el comentario sobra." }]

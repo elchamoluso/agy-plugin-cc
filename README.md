@@ -155,7 +155,7 @@ El broker responde a cada petición `session/request_permission` según el modo 
 | Leer (`read`, `search`, `think`) | aprobar | aprobar | aprobar |
 | Editar / borrar / mover dentro de `--root` | aprobar | preguntar | negar |
 | Editar / borrar / mover fuera de `--root` | negar | negar | negar |
-| Órdenes de la lista de solo lectura (`git status`/`log`, `git diff --no-ext-diff --no-textconv`, `ls`, `cat`, `grep`, `head`…) | aprobar | preguntar | aprobar |
+| Órdenes de la lista de solo lectura (`git status`/`log`, `git diff --no-ext-diff --no-textconv`, `ls`, `cat`, `grep`, `head`…) | aprobar | preguntar | aprobar, salvo `git status`/`diff`/`blame`/`ls-files -m`, que se niegan |
 | Otras órdenes y herramientas (incluidas llamadas MCP) | preguntar | preguntar | negar |
 | Prohibido siempre | negar | negar | negar |
 
@@ -163,7 +163,7 @@ Siempre se niegan: `git push`, publicación de paquetes (`npm`/`pnpm`/`yarn`/`ca
 `docker push`), operaciones de escritura con `gh` (también `gh api` con método o campos),
 despliegues (`wrangler`, `vercel`, `firebase`, `netlify`, `fly`, `gcloud`, `cf`, `railway`, `heroku`,
 `clasp push`), logins, envío de correo o mensajes, editar la configuración o los hooks de git
-(`.git/config`, `.git/hooks`), cualquier lectura o escritura en `~/secrets` (también tras `cd`,
+(`.git/config`, `.git/hooks`, `.git/info`), cualquier lectura o escritura en `~/secrets` (también tras `cd`,
 `..`, comodines, llaves, enlaces simbólicos o búsquedas recursivas que lo contienen) y
 `switch_mode`. Se buscan también dentro de `bash -c`, `eval`, `$(…)`, `npx`, `sudo` y `xargs`.
 
@@ -199,12 +199,17 @@ broker arranca `agy` con un entorno que los apaga, y todas las órdenes de `agy`
 `format.pretty=medium` como `GIT_CONFIG_COUNT` (gana a todos los archivos de configuración), y
 `GIT_PAGER=cat`, `PAGER=cat` y `GIT_OPTIONAL_LOCKS=0` (`git status` no reescribe el índice). En
 `read-only` además `core.hooksPath=/dev/null` (ningún hook) y `GIT_ATTR_SOURCE` con el árbol vacío
-(el `.gitattributes` del proyecto no activa filtros ni drivers; git 2.40 o posterior). En los otros
-modos los hooks y los filtros siguen: `agy` puede hacer commits, y un commit necesita los del
-proyecto (git-lfs, finales de línea). Una orden que quita ese entorno (`env -u`, `env -i`,
-`exec -c`, `unset`) nunca pasa sola. Lo que queda: `git diff` sigue refrescando los datos de
-`stat` del índice (no su contenido), y en `commands` y `all` los filtros `clean` de la
-configuración (git-lfs) corren en `git status` y `git diff` como en cualquier `git status`.
+(el `.gitattributes` del proyecto no activa drivers; git 2.40 o posterior), y `git status`,
+`git diff`, `git blame` y `git ls-files -m` no pasan: leen el árbol de trabajo, y ahí corren los
+filtros `clean` que piden los atributos, también los de `.git/info/attributes` o
+`core.attributesFile`, que `GIT_ATTR_SOURCE` no tapa. La revisión ya trae el diff, y `git log` y
+`git show` leen la historia. En los otros modos los hooks y los filtros siguen: `agy` puede hacer
+commits, y un commit necesita los del proyecto (git-lfs, finales de línea). Una orden que quita ese
+entorno (`env -u`, `env -i`, `exec -c`, `unset`) nunca pasa sola, y las opciones largas de los
+envoltorios se leen por su prefijo único, como lo hace GNU (`env --split-s='git push'` se niega).
+Lo que queda: en `commands` y `all`, `git diff` refresca los datos de `stat` del índice (no su
+contenido) y los filtros `clean` de la configuración (git-lfs) corren en `git status` y `git diff`
+como en cualquier `git status`.
 
 El broker elige siempre `allow_once`, nunca `allow_always`, para no grabar reglas permanentes en la
 configuración de `agy`. Cuando una acción se niega, `agy` cierra su turno actual y el broker le

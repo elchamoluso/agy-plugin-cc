@@ -81,7 +81,8 @@ test("decide: modes for commands", () => {
   const call = (line) => ({ kind: "execute", title: line, rawInput: { CommandLine: line } });
   assert.equal(decide(call("git status"), { approve: "commands" }).action, "allow");
   assert.equal(decide(call("git status"), { approve: "all" }).action, "ask");
-  assert.equal(decide(call("git status"), { approve: "read-only" }).action, "allow");
+  assert.equal(decide(call("git status"), { approve: "read-only" }).action, "deny"); // reads the work tree
+  assert.equal(decide(call("git log --oneline"), { approve: "read-only" }).action, "allow");
   assert.equal(decide(call("npm test"), { approve: "commands" }).action, "ask");
   assert.equal(decide(call("npm test"), { approve: "read-only" }).action, "deny");
   const push = decide(call("git push"), { approve: "all" });
@@ -389,4 +390,44 @@ test("codex review (3rd), kit: programs the firewall does not look into come to 
     assert.equal(decide(call(line), { approve: "commands" }).action, "ask", line);
     assert.equal(decide(call(line), { approve: "read-only" }).action, "deny", line);
   }
+});
+
+test("codex review (4th): in a read-only job no git command reads the work tree, where attribute filters run", () => {
+  const call = (line) => ({ kind: "execute", title: line, rawInput: { CommandLine: line } });
+  // .git/info/attributes and core.attributesFile are not hidden by GIT_ATTR_SOURCE, and git
+  // before 2.40 ignores it: the commands that run clean filters do not pass at all.
+  for (const line of ["git status", "git status --short", "git diff --no-ext-diff --no-textconv", "git diff --cached --no-ext-diff --no-textconv",
+    "git blame --no-textconv a.js", "git ls-files -m", "git ls-files --deleted", "git ls-files -dm", "git --no-pager status",
+    "git log --oneline && git status", "git status | head"]) {
+    const d = decide(call(line), { approve: "read-only" });
+    assert.equal(d.action, "deny", line);
+    assert.match(d.reason, /work tree/, line);
+    assert.equal(decide(call(line), { approve: "commands" }).action, "allow", line);
+  }
+  for (const line of ["git log --oneline", "git log -p --no-ext-diff --no-textconv -3", "git show --no-ext-diff --no-textconv HEAD",
+    "git ls-files", "git ls-files -o --exclude-standard", "git rev-parse HEAD", "git grep -n foo", "ls -la"]) {
+    assert.equal(decide(call(line), { approve: "read-only" }).action, "allow", line);
+  }
+});
+
+test("codex review (4th): a wrapper's long option counts by its unique prefix, as getopt_long reads it", () => {
+  for (const line of ["env --split-s='git push origin main'", "env --split-str='git push'", "env --uns X git push",
+    "xargs --arg lista git push", "xargs --replace git push", "sudo --us root git push", "timeout --sig KILL 5 git push",
+    "time --out /dev/null git push", "nice --adj 5 git push"]) {
+    assert.equal(ro(line), "forbidden", line);
+  }
+  assert.equal(ro("env --ignore-env git status"), "command");
+  assert.equal(ro("env --c git log"), "command"); // --chdir: git is the folder, log the command
+});
+
+test("codex review (4th): .git/info (attributes, exclude) is git's own, like config and hooks", () => {
+  const root = tmpDir();
+  const edit = (p) => ({ kind: "edit", title: "Edit", rawInput: { Path: p } });
+  const d = decide(edit(path.join(root, ".git", "info", "attributes")), { approve: "commands", roots: [root], cwd: root });
+  assert.equal(d.action, "deny");
+  assert.match(d.reason, /\.git\/info/);
+  for (const line of ["echo '* filter=x' > .git/info/attributes", "cp a .git/info/attributes", "tee -a .git/info/exclude < x"]) {
+    assert.equal(ro(line, root), "forbidden", line);
+  }
+  assert.equal(ro("cat .git/info/exclude", root), "read-only");
 });

@@ -50,7 +50,11 @@ agy-companion exec --cwd <project> --root <folder> [--root <folder>] --brief-fil
   `grep`…, with listed options only; `git diff`/`show`/`blame` only with `--no-ext-diff
   --no-textconv`, which stop git from running programs from its configuration); every other command comes to you, even harmless-looking ones
   (`rg`, `find`, `node --version`): approve them if the brief implies them. `all`: every edit and
-  command comes to you. `read-only`: nothing is written (reviews).
+  command comes to you. `read-only`: nothing is written (reviews), and `git status`, `git diff`,
+  `git blame` and `git ls-files -m` are denied too: they read the work tree, where a filter from
+  git's attributes may run. agy runs with git's configured programs switched off (fsmonitor, pager,
+  gpg; in `read-only` also hooks): do not approve a command that drops that environment
+  (`env -i`, `env -u GIT_…`, `unset`).
 - Always denied: push, publish, deploy, logins, sending messages, `~/secrets`.
 - Without `--model`, agy's own default. It prints the job id.
 

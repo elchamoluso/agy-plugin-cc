@@ -227,7 +227,7 @@ export function systemAppend({ roots, approve }) {
   const mode = {
     commands: "Reading, searching and editing inside that scope need no approval: use your own file tools for them (read, search, find). Commands wait for Claude's approval, except a short list of plain read-only ones (git status, git log, ls, cat, grep, head…; git diff, git show and git blame only with --no-ext-diff --no-textconv), so do not use commands to read or search.",
     all: "Every edit and every command waits for Claude's approval.",
-    "read-only": "This is a read-only job (a review): do not modify any file. Read and search with your own file tools; only a short list of plain read-only commands may run (git status, git log, ls, cat, grep, head…; git diff, git show, git log -p and git blame only with --no-ext-diff --no-textconv)."
+    "read-only": "This is a read-only job (a review): do not modify any file. Read and search with your own file tools; only a short list of plain read-only commands may run (git log, ls, cat, grep, head…; git show and git log -p only with --no-ext-diff --no-textconv). git status, git diff, git blame and git ls-files -m read the work tree and are denied here."
   }[approve];
   return [
     "You are carrying out a job that Claude (Claude Code) planned and delegated to you. Claude supervises you and answers your permission requests.",
@@ -723,7 +723,7 @@ export function reviewBrief({ label, stat, diff, truncated, originalKiB, extra, 
   const parts = [
     "You are a senior software engineer giving a second-opinion code review.",
     `Review the changes in this repository: ${label}. Review ONLY those changes; use the rest of the code as context.`,
-    "You may explore the repository to check how the changed code is used: read and search with your own file tools, and use git diff, git log or git show for history, always with --no-ext-diff --no-textconv (without them they are denied). Other commands are denied. This is a read-only job: do not modify files, and do not run tests, builds or installers.",
+    "You may explore the repository to check how the changed code is used: read and search with your own file tools, and use git log or git show for history, with --no-ext-diff --no-textconv when they show a diff (without them they are denied). git status, git diff and git blame read the work tree and are denied in a review: the diff is below. Other commands are denied. This is a read-only job: do not modify files, and do not run tests, builds or installers.",
     "For each finding give: severity (P0 blocker / P1 major / P2 minor / P3 nit), file and line, what is wrong, why it matters, and a concrete fix.",
     "Order findings by severity. If the changes look correct, say so explicitly and mention at most the few improvements that are genuinely worth it.",
     "Write the review in Spanish unless the instructions below ask for another language."
@@ -739,7 +739,7 @@ export function reviewBrief({ label, stat, diff, truncated, originalKiB, extra, 
     parts.push(adversarial ? "## Focus of the adversarial review" : "## Extra instructions from the user", extra, "");
   }
   if (truncated) {
-    parts.push(`NOTE: the diff below was truncated (original ${originalKiB} KiB). Use git diff to see the rest.`, "");
+    parts.push(`NOTE: the diff below was truncated (original ${originalKiB} KiB). For the rest, read the changed files with your own tools, or use git log -p --no-ext-diff --no-textconv for committed changes.`, "");
   }
   parts.push("## Diff", "```diff", diff, "```");
   return parts.join("\n");

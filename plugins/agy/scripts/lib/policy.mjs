@@ -361,7 +361,7 @@ const SAFE_ASSIGNMENT = /^((LC_[A-Z]+|LANG|LANGUAGE|TZ|NO_COLOR|FORCE_COLOR|TERM
 const SYSTEM_BIN = /^\/(usr\/)?(local\/)?s?bin\/[^/]+$/;
 // Wrappers run the command after their options; the options listed take a value.
 const WRAPPERS = {
-  env: ["-u", "--unset", "-C", "--chdir", "-P"],
+  env: ["-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"],
   command: [],
   builtin: [],
   exec: ["-a"],
@@ -370,10 +370,39 @@ const WRAPPERS = {
   timeout: ["-s", "--signal", "-k", "--kill-after"],
   stdbuf: ["-i", "-o", "-e", "--input", "--output", "--error"],
   nohup: [],
-  sudo: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir", "--prompt", "--host"],
+  sudo: ["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "-R", "--user", "--group", "--chdir", "--prompt", "--host",
+    "--close-from", "--role", "--type", "--other-user", "--command-timeout", "--chroot"],
   doas: ["-u", "-C"],
-  xargs: ["-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--max-lines", "--delimiter", "--eof", "--max-chars", "--arg-file", "--replace"]
+  // --eof, --replace and --max-lines take their value only attached (--replace={}), never the next word.
+  xargs: ["-I", "-n", "-P", "-L", "-d", "-E", "-s", "-a", "--max-args", "--max-procs", "--delimiter", "--max-chars", "--arg-file", "--process-slot-var"]
 };
+// Every long option of each wrapper, also those without a value: getopt_long takes any prefix
+// that fits only one (env --split-s='git push' is --split-string), so they are read that way.
+// The shell builtins (command, builtin, exec) have none.
+const WRAPPER_LONG = {
+  env: ["--ignore-environment", "--null", "--unset", "--chdir", "--split-string", "--block-signal", "--default-signal",
+    "--ignore-signal", "--list-signal-handling", "--debug", "--argv0", "--help", "--version"],
+  time: ["--format", "--portability", "--output", "--append", "--verbose", "--quiet", "--help", "--version"],
+  nice: ["--adjustment", "--help", "--version"],
+  timeout: ["--signal", "--kill-after", "--preserve-status", "--foreground", "--verbose", "--help", "--version"],
+  stdbuf: ["--input", "--output", "--error", "--help", "--version"],
+  nohup: ["--help", "--version"],
+  sudo: ["--askpass", "--background", "--bell", "--close-from", "--chdir", "--preserve-env", "--edit", "--group", "--set-home",
+    "--help", "--host", "--login", "--remove-timestamp", "--reset-timestamp", "--list", "--non-interactive", "--preserve-groups",
+    "--prompt", "--chroot", "--role", "--stdin", "--shell", "--type", "--command-timeout", "--other-user", "--user", "--version",
+    "--validate"],
+  xargs: ["--null", "--arg-file", "--delimiter", "--eof", "--replace", "--max-lines", "--max-args", "--interactive",
+    "--no-run-if-empty", "--max-chars", "--show-limits", "--verbose", "--exit", "--max-procs", "--open-tty", "--process-slot-var",
+    "--help", "--version"]
+};
+// `--name[=value]` with its name written in full when a prefix fits only one option; as written otherwise.
+export function fullLongOption(wrapper, a) {
+  const eq = a.indexOf("=");
+  const name = eq === -1 ? a : a.slice(0, eq);
+  const options = WRAPPER_LONG[wrapper] ?? [];
+  const fits = options.includes(name) ? [name] : options.filter((o) => o.startsWith(name));
+  return fits.length === 1 ? fits[0] + (eq === -1 ? "" : a.slice(eq)) : a;
+}
 // Wrappers that keep a read-only command read-only (nohup writes nohup.out; sudo, doas and
 // xargs change who runs it or with what).
 const TRUSTED_WRAPPERS = new Set(["env", "command", "builtin", "exec", "time", "nice", "timeout", "stdbuf"]);
@@ -444,7 +473,7 @@ export function simpleCommands(line, depth = 0) {
         trusted = trusted && TRUSTED_WRAPPERS.has(name);
         let k = 1;
         while (k < argv.length) {
-          const a = argv[k];
+          const a = argv[k].startsWith("--") && argv[k] !== "--" ? fullLongOption(name, argv[k]) : argv[k];
           if (a === "--") {
             k += 1;
             break;
@@ -807,7 +836,7 @@ function wordInSecrets(word, { home, cwd }) {
 export function gitInternal(p) {
   const parts = String(p).split("/");
   const at = parts.indexOf(".git");
-  return at !== -1 && parts.slice(at + 1).some((c) => /^(config|config\.worktree|hooks)$/.test(c));
+  return at !== -1 && parts.slice(at + 1).some((c) => /^(config|config\.worktree|hooks|info)$/.test(c));
 }
 
 // --- Classification ---------------------------------------------------------------------
@@ -1179,7 +1208,26 @@ function isReadOnly({ argv, redirects, trusted, expands, globs, direct }) {
   return Object.hasOwn(READ_ONLY_TOOLS, argv[0]) && READ_ONLY_TOOLS[argv[0]](argv.slice(1));
 }
 
-// Classifies a whole command line: { kind: "forbidden"|"read-only"|"command", reason }.
+// git commands that read the work tree, and so run the clean filters that a .gitattributes
+// (also .git/info/attributes or core.attributesFile, which GIT_ATTR_SOURCE does not hide) asks
+// for: git status, diff, blame, and ls-files when it compares files (-m, -d).
+function readsWorkTree(argv) {
+  if (argv[0] !== "git") {
+    return false;
+  }
+  const { name, args } = gitSubcommand(argv);
+  if (["status", "diff", "blame"].includes(name)) {
+    return true;
+  }
+  if (name === "ls-files") {
+    const parsed = parseOptions(args, GIT_READ_ONLY["ls-files"]);
+    return parsed === null || parsed.used.some((u) => ["-m", "-d", "--modified", "--deleted"].includes(u));
+  }
+  return false;
+}
+
+// Classifies a whole command line: { kind: "forbidden"|"read-only"|"command", reason, workTree }.
+// workTree: a read-only git command reads the work tree (see readsWorkTree).
 // `cwd`: the folder the line runs in (null when unknown), to resolve its relative paths.
 export function classifyCommand(line, { home = os.homedir(), cwd = null } = {}) {
   const { commands, opaque } = simpleCommands(line);
@@ -1206,7 +1254,7 @@ export function classifyCommand(line, { home = os.homedir(), cwd = null } = {}) 
     }
     const writes = c.redirects.filter((r) => r.op.includes(">")).map((r) => r.target);
     if (writes.some(gitInternal) || (!isReadOnly(c) && c.words.some((w) => gitInternal(w) || gitInternal(expandHome(w, home))))) {
-      return forbidden("Editing git's own config or hooks (.git/config, .git/hooks) is not done in a delegated job.");
+      return forbidden("Editing git's own config, hooks or attributes (.git/config, .git/hooks, .git/info) is not done in a delegated job.");
     }
     if (c.argv[0] === "cd" || c.argv[0] === "pushd") {
       const target = c.argv.slice(1).find((a) => !a.startsWith("-") || a === "-");
@@ -1228,7 +1276,7 @@ export function classifyCommand(line, { home = os.homedir(), cwd = null } = {}) 
     return forbidden(SECRETS);
   }
   if (!opaque && commands.length && commands.every(isReadOnly)) {
-    return { kind: "read-only", reason: "read-only command" };
+    return { kind: "read-only", reason: "read-only command", workTree: commands.some((c) => readsWorkTree(c.argv)) };
   }
   return {
     kind: "command",
@@ -1318,6 +1366,13 @@ export function decide(toolCall, { approve = "commands", roots = [], cwd = proce
     if (c.kind === "forbidden") {
       return { action: "deny", reason: c.reason, category: "forbidden command" };
     }
+    if (c.kind === "read-only" && approve === "read-only" && c.workTree) {
+      return {
+        action: "deny",
+        reason: readOnlyJob("git status, diff, blame and ls-files -m read the work tree and may run the project's filters; the diff to review is in your brief, and git log and git show read the history"),
+        category: "command"
+      };
+    }
     if (c.kind === "read-only") {
       return approve === "all"
         ? { action: "ask", reason: "Every action needs Claude's approval in this job.", category: "read-only command" }
@@ -1345,7 +1400,7 @@ export function decide(toolCall, { approve = "commands", roots = [], cwd = proce
     if (paths.some(gitInternal)) {
       return {
         action: "deny",
-        reason: "Editing git's own config or hooks (.git/config, .git/hooks) is not done in a delegated job: use git commands, or note it in your report.",
+        reason: "Editing git's own config, hooks or attributes (.git/config, .git/hooks, .git/info) is not done in a delegated job: use git commands, or note it in your report.",
         category: "edit git internals"
       };
     }

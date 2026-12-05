@@ -44,6 +44,16 @@ están en las pruebas.
   lanzaría `post-index-change`) y sin los filtros que activa el `.gitattributes` del proyecto
   (`GIT_ATTR_SOURCE` con el árbol vacío, el de sha1 o el de sha256). Probado con git de verdad y
   con `agy`: las trampas dejan marca sin el entorno y ninguna con él.
+- Cuarta revisión (codex review, sobre `9e8229b`): en `read-only`, `git status`, `git diff`,
+  `git blame` y `git ls-files -m` ya no pasan solos. Leen el árbol de trabajo, y ahí corren los
+  filtros `clean` de los atributos, también los de `.git/info/attributes` o `core.attributesFile`,
+  que `GIT_ATTR_SOURCE` no tapa (y que git anterior a 2.40 ignora). Las revisiones ya traen el
+  diff; `git log` y `git show` siguen.
+- Las opciones largas de los envoltorios (`env`, `sudo`, `timeout`, `time`, `nice`, `stdbuf`,
+  `xargs`) se leen por su prefijo único, como `getopt_long`: `env --split-s='git push'`,
+  `env --uns X git push` o `xargs --arg lista git push` se niegan. `xargs --eof`, `--replace` y
+  `--max-lines` ya no se comen la palabra siguiente (su valor va pegado).
+- `.git/info` (attributes, exclude) se protege como `.git/config` y `.git/hooks`.
 - `env -` ya no esconde la orden a las prohibiciones (`env - git push` se niega).
 - `gh api -XPOST` (método pegado) se niega como `-X POST`.
 - Las actualizaciones de una llamada de `agy` ya no borran lo que anunció: `rawInput` se fusiona

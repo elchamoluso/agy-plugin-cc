@@ -17,8 +17,9 @@ Core constraint:
 How it works: the companion collects the diff (working tree if dirty, otherwise the branch
 against the default branch; `--base <ref>` forces a branch comparison) and starts a read-only
 agy job over ACP. agy gets the diff, reads and searches the repository with its own tools, and may
-run a short list of plain read-only commands (git diff and git show with `--no-ext-diff
---no-textconv`, git log, cat…); anything else is denied automatically, so nothing waits for you. Without
+run a short list of plain read-only commands (git log, git show with `--no-ext-diff
+--no-textconv`, cat…; not git status, diff or blame, which read the work tree and may run its
+filters); anything else is denied automatically, so nothing waits for you. Without
 `--model`, agy's own default model is used. A review usually takes 1–5 minutes.
 
 Run it with the Bash tool and `run_in_background: true`, passing the raw arguments as ONE
