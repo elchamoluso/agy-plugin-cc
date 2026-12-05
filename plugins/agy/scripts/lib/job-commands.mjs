@@ -294,7 +294,7 @@ export async function handleExec(argv, ctx) {
     }
     return realPath(r);
   });
-  enforceGate([cwd, ...roots]);
+  enforceGate([cwd, ...roots], { action: "exec" });
   let brief = positionals.join(" ").trim();
   if (values["brief-file"]) {
     brief = fs.readFileSync(values["brief-file"], "utf8").trim();
@@ -556,7 +556,7 @@ export async function handleContinueJob(argv, ctx) {
   if (!job.sessionId) {
     throw new UsageError(`Job ${job.id} never opened an agy session; start a new one with exec`);
   }
-  enforceGate([job.cwd, ...(job.roots ?? [])]);
+  enforceGate([job.cwd, ...(job.roots ?? [])], { action: "continue-job" });
   const status = effectiveStatus(job);
   if (["starting", "working", "waiting"].includes(status)) {
     throw new UsageError(`Job ${job.id} is ${status}: wait until its turn ends (agy-companion wait ${job.id})`);
@@ -753,7 +753,8 @@ export async function handleReview(raw, ctx, { adversarial }) {
   const requestedModel = resolveModelAlias(options.model);
   checkEffort(options.effort);
   const repo = realPath(ensureGitRepository(process.cwd()));
-  enforceGate([realPath(process.cwd()), repo]); // the diff goes to agy inside the prompt: no tool would see it
+  // The diff goes to agy inside the prompt: no tool would see it.
+  enforceGate([realPath(process.cwd()), repo], { action: adversarial ? "adversarial-review" : "review" });
   const context = collectReviewContext(process.cwd(), { base: options.base ?? null });
   if (!context.diff.trim()) {
     throw new UsageError(`Nothing to review: the diff for ${context.label} is empty.`);
@@ -1035,7 +1036,7 @@ export async function handleSetup(argv, ctx) {
     lines.push(`- ACP (agy acp): FAILED (${error.message}) — exec and the reviews need it; update agy.`);
   }
 
-  const gate = checkGate([realPath(process.cwd())]);
+  const gate = checkGate([realPath(process.cwd())], { action: "setup" });
   if (!gate.configured) {
     lines.push("- Gate: none (no gate.json) — nothing is checked before work goes to agy");
   } else if (!gate.command) {

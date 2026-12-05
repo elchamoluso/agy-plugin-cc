@@ -3,11 +3,13 @@
 //
 //   {"command": ["/absolute/path/to/program", "fixed", "args"]}
 //
-// The plugin runs it, without a shell, with the working folder and the job's roots appended. Exit 0 lets the work
-// through; anything else stops it, and the gate's stderr is the reason shown to Claude. A review's diff and a
+// The plugin runs it, without a shell, with the working folder and the job's roots appended, and AGY_GATE_ACTION in
+// its environment: exec, continue-job, review, adversarial-review, ask, continue or setup (ask and continue give agy
+// no tools). Exit 0 lets the work through; anything else stops it, and the gate's stderr is the reason shown to
+// Claude. A review's diff and a
 // question's text go to agy inside the prompt, not through any tool, so a PreToolUse hook in agy cannot stop them:
 // this can. Once a machine has a gate file, the plugin fails closed: a file that cannot be read, has no valid
-// command, or a gate that cannot run or times out stops everything. Without the file, nothing changes.
+// command, or a gate that cannot run or times out (it is then killed with SIGKILL) stops everything. Without the file, nothing changes.
 //
 // agentes-global writes one for its «sin_agy» list: folders agy must not see on that machine (data protection).
 
@@ -56,7 +58,7 @@ export function gateCommand(file = gateFile()) {
 }
 
 // {configured, ok, reason, command}: never throws.
-export function checkGate(paths, file = gateFile()) {
+export function checkGate(paths, { file = gateFile(), action = "", timeoutMs = GATE_TIMEOUT_MS } = {}) {
   let command;
   try {
     command = gateCommand(file);
@@ -68,7 +70,9 @@ export function checkGate(paths, file = gateFile()) {
   }
   const result = spawnSync(command[0], [...command.slice(1), ...paths.map(String)], {
     encoding: "utf8",
-    timeout: GATE_TIMEOUT_MS,
+    env: { ...process.env, AGY_GATE_ACTION: action },
+    timeout: timeoutMs,
+    killSignal: "SIGKILL", // a gate that ignores SIGTERM must not hang every command
     stdio: ["ignore", "pipe", "pipe"]
   });
   if (result.error) {
@@ -82,8 +86,8 @@ export function checkGate(paths, file = gateFile()) {
 }
 
 // Throws GateError when the gate stops the work.
-export function enforceGate(paths, file = gateFile()) {
-  const gate = checkGate(paths, file);
+export function enforceGate(paths, { file = gateFile(), action = "" } = {}) {
+  const gate = checkGate(paths, { file, action });
   if (!gate.ok) {
     throw new GateError(`stopped by the gate (${file}): ${gate.reason}`);
   }

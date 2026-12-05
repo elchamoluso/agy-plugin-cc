@@ -426,13 +426,13 @@ async function executePrompt({ prompt, options, conversationId }) {
 
 async function handleAsk(raw) {
   const { options, prompt } = extractLeadingFlags(raw);
-  enforceGate([process.cwd()]);
+  enforceGate([process.cwd()], { action: "ask" });
   await executePrompt({ prompt, options, conversationId: options.conversation ?? null });
 }
 
 async function handleContinue(raw) {
   const { options, prompt } = extractLeadingFlags(raw);
-  enforceGate([process.cwd()]);
+  enforceGate([process.cwd()], { action: "continue" });
   const recalled = recallConversation();
   const conversationId = options.conversation ?? recalled?.conversationId;
   if (!conversationId) {

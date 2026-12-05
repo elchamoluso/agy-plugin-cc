@@ -16,7 +16,7 @@ function gateScript(dir) {
   fs.writeFileSync(file, `#!${process.execPath}
 const paths = process.argv.slice(3);
 const fs = await import("node:fs");
-fs.appendFileSync(${JSON.stringify(path.join(dir, "calls.log"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
+fs.appendFileSync(${JSON.stringify(path.join(dir, "calls.log"))}, JSON.stringify([process.env.AGY_GATE_ACTION, ...process.argv.slice(2)]) + "\\n");
 const bad = paths.find((p) => p.includes("vetado"));
 if (bad) { process.stderr.write("RGPD: not with " + bad); process.exit(1); }
 `);
@@ -43,25 +43,25 @@ function companion(args, env, { cwd } = {}) {
 
 test("gate: none without the file; closed when the file is broken; the command decides", () => {
   assert.equal(gateCommand(path.join(configDir(), "gate.json")), null);
-  assert.deepEqual(checkGate(["/x"], path.join(configDir(), "gate.json")), { configured: false, ok: true, reason: "", command: null });
+  assert.deepEqual(checkGate(["/x"], { file: path.join(configDir(), "gate.json") }), { configured: false, ok: true, reason: "", command: null });
   for (const bad of ["{not json", { command: "agentes puerta agy" }, { command: [] }, { command: ["relative/gate", "x"] }, { other: 1 }]) {
-    const r = checkGate(["/x"], path.join(configDir(bad), "gate.json"));
+    const r = checkGate(["/x"], { file: path.join(configDir(bad), "gate.json") });
     assert.equal(r.ok, false, JSON.stringify(bad));
     assert.equal(r.configured, true);
   }
-  const missing = checkGate(["/x"], path.join(configDir({ command: [path.join(base, "no-such-gate")] }), "gate.json"));
+  const missing = checkGate(["/x"], { file: path.join(configDir({ command: [path.join(base, "no-such-gate")] }), "gate.json") });
   assert.equal(missing.ok, false);
   assert.match(missing.reason, /could not run/);
 
   const dir = tmpDir("agy-gate-script-");
   const file = path.join(configDir({ command: [gateScript(dir), "agy"] }), "gate.json");
-  assert.equal(checkGate(["/ok", "/ok/2"], file).ok, true);
-  const stopped = checkGate(["/ok", "/data/vetado/x"], file);
+  assert.equal(checkGate(["/ok", "/ok/2"], { file, action: "exec" }).ok, true);
+  const stopped = checkGate(["/ok", "/data/vetado/x"], { file });
   assert.equal(stopped.ok, false);
   assert.equal(stopped.reason, "RGPD: not with /data/vetado/x");
-  assert.throws(() => enforceGate(["/vetado"], file), /stopped by the gate .*RGPD: not with \/vetado/);
+  assert.throws(() => enforceGate(["/vetado"], { file }), /stopped by the gate .*RGPD: not with \/vetado/);
   const calls = fs.readFileSync(path.join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.deepEqual(calls[0], ["agy", "/ok", "/ok/2"]);
+  assert.deepEqual(calls[0], ["exec", "agy", "/ok", "/ok/2"]);
 });
 
 test("gate: exec, review, ask and continue --job stop before agy is started", async () => {
@@ -105,6 +105,8 @@ test("gate: exec, review, ask and continue --job stop before agy is started", as
     assert.match(review.stderr, /RGPD: not with/, cmd);
   }
   assert.deepEqual(fakeLog(log), [], "agy was never started");
+  const actions = fs.readFileSync(path.join(dir, "calls.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)[0]);
+  assert.deepEqual(actions, ["exec", "exec", "ask", "continue", "review", "adversarial-review"]);
 
   // A job started where the gate allowed it, then the gate changed: continue --job is stopped too.
   const jobs = path.join(env.AGY_PLUGIN_DATA, "jobs", "j1");
@@ -133,6 +135,19 @@ test("gate: a broken gate file stops everything and setup says so", async () => 
   const setup = await companion(["setup", "--no-link"], env, { cwd: base });
   assert.equal(setup.code, 1);
   assert.match(setup.stdout, /- Gate: BROKEN — the gate file .* is not valid JSON/);
+});
+
+test("gate: one that ignores SIGTERM is killed at the timeout and stops the work", () => {
+  const dir = tmpDir("agy-gate-stuck-");
+  const stuck = path.join(dir, "stuck.mjs");
+  fs.writeFileSync(stuck, `#!${process.execPath}\nprocess.on("SIGTERM", () => {});\nsetInterval(() => {}, 1000);\n`);
+  fs.chmodSync(stuck, 0o755);
+  const file = path.join(configDir({ command: [stuck] }), "gate.json");
+  const started = Date.now();
+  const r = checkGate(["/x"], { file, timeoutMs: 300 });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /could not run|SIGKILL/);
+  assert.ok(Date.now() - started < 10_000, "it did not hang");
 });
 
 test("processAlive checks the command line where there is no /proc too", async () => {

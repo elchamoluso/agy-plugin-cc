@@ -239,10 +239,12 @@ lectura; cualquier otra orden o edición se niega automáticamente sin molestar 
 - **Puerta opcional (`gate.json`)**: si existe `~/.config/agy-plugin/gate.json` (o
   `$AGY_PLUGIN_CONFIG_DIR/gate.json`) con `{"command": ["/ruta/absoluta", "args", "fijos"]}`, el plugin ejecuta esa
   orden, sin shell, con la carpeta y las raíces del trabajo añadidas, antes de `exec`, `continue --job`, las dos
-  revisiones, `ask` y `continue`. Si no sale con 0, no lanza nada y muestra su stderr como motivo. Sirve para lo que
+  revisiones, `ask` y `continue`, y le dice cuál en `AGY_GATE_ACTION` (`exec`, `continue-job`, `review`,
+  `adversarial-review`, `ask`, `continue` o `setup`; `ask` y `continue` no dan herramientas a `agy`). Si no sale con 0,
+  no lanza nada y muestra su stderr como motivo. Sirve para lo que
   un hook `PreToolUse` no ve: el diff de una revisión y el texto de una pregunta van a `agy` dentro del prompt, sin
   pasar por ninguna herramienta. Con el archivo puesto, falla cerrado: un JSON roto, una orden que no es absoluta, que
-  no arranca o que tarda más de 30 s lo paran todo, y `/agy:setup` lo marca. Sin el archivo, nada cambia. El kit
+  no arranca o que tarda más de 30 s (entonces se mata con `SIGKILL`) lo paran todo, y `/agy:setup` lo marca. Sin el archivo, nada cambia. El kit
   `agentes-global` lo usa para las carpetas con las que `agy` no puede trabajar en una máquina (RGPD).
 - **Sin `/proc` (macOS)**: el plugin comprueba que un PID sigue siendo su broker o su `agy` con `ps`, así que un PID
   reutilizado no cuenta como vivo.
