@@ -43,12 +43,18 @@ function companion(args, env, { cwd } = {}) {
 
 test("gate: none without the file; closed when the file is broken; the command decides", () => {
   assert.equal(gateCommand(path.join(configDir(), "gate.json")), null);
-  assert.deepEqual(checkGate(["/x"], { file: path.join(configDir(), "gate.json") }), { configured: false, ok: true, reason: "", command: null });
+  assert.deepEqual(checkGate(["/x"], { file: path.join(configDir(), "gate.json") }), { configured: false, ok: true, broken: false, reason: "", command: null });
   for (const bad of ["{not json", { command: "agentes puerta agy" }, { command: [] }, { command: ["relative/gate", "x"] }, { other: 1 }]) {
     const r = checkGate(["/x"], { file: path.join(configDir(bad), "gate.json") });
     assert.equal(r.ok, false, JSON.stringify(bad));
     assert.equal(r.configured, true);
   }
+  const dangling = path.join(configDir(), "gate.json");
+  fs.symlinkSync(path.join(base, "no-such-target.json"), dangling);
+  const r = checkGate(["/x"], { file: dangling });
+  assert.equal(r.ok, false);
+  assert.equal(r.configured, true);
+  assert.match(r.reason, /broken link/);
   const missing = checkGate(["/x"], { file: path.join(configDir({ command: [path.join(base, "no-such-gate")] }), "gate.json") });
   assert.equal(missing.ok, false);
   assert.match(missing.reason, /could not run/);
@@ -135,6 +141,22 @@ test("gate: a broken gate file stops everything and setup says so", async () => 
   const setup = await companion(["setup", "--no-link"], env, { cwd: base });
   assert.equal(setup.code, 1);
   assert.match(setup.stdout, /- Gate: BROKEN — the gate file .* is not valid JSON/);
+
+  // A gate that cannot run, or exits with something other than 0 or 1, is a problem; 1 is an answer.
+  const run = (command) => companion(["setup", "--no-link"], { ...env, AGY_PLUGIN_CONFIG_DIR: configDir({ command }) }, { cwd: base });
+  const missing = await run([path.join(base, "no-such-gate")]);
+  assert.equal(missing.code, 1);
+  assert.match(missing.stdout, /FAILING — the gate .* could not run/);
+  const two = path.join(base, "exit2.mjs");
+  fs.writeFileSync(two, `#!${process.execPath}\nprocess.stderr.write("cannot tell");\nprocess.exit(2);\n`);
+  fs.chmodSync(two, 0o755);
+  assert.match((await run([two])).stdout, /FAILING — cannot tell/);
+  const one = path.join(base, "exit1.mjs");
+  fs.writeFileSync(one, `#!${process.execPath}\nprocess.stderr.write("not here");\nprocess.exit(1);\n`);
+  fs.chmodSync(one, 0o755);
+  const stopped = await run([one]);
+  assert.match(stopped.stdout, /This folder: STOPPED — not here/);
+  assert.doesNotMatch(stopped.stdout, /FAILING/);
 });
 
 test("gate: one that ignores SIGTERM is killed at the timeout and stops the work", () => {

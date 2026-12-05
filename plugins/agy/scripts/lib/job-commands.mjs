@@ -1042,6 +1042,10 @@ export async function handleSetup(argv, ctx) {
   } else if (!gate.command) {
     healthy = false;
     lines.push(`- Gate: BROKEN — ${gate.reason}. Every job, review and question is stopped until it is fixed.`);
+  } else if (gate.broken) {
+    healthy = false;
+    lines.push(`- Gate (${gateFile()}): ${gate.command.join(" ")}`);
+    lines.push(`  FAILING — ${oneLine(gate.reason, 300)}. Every job, review and question is stopped until it works.`);
   } else {
     lines.push(`- Gate (${gateFile()}): ${gate.command.join(" ")}`);
     lines.push(gate.ok ? "  This folder: allowed" : `  This folder: STOPPED — ${oneLine(gate.reason, 300)}`);

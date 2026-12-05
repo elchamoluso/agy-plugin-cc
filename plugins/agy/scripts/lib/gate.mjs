@@ -6,7 +6,8 @@
 // The plugin runs it, without a shell, with the working folder and the job's roots appended, and AGY_GATE_ACTION in
 // its environment: exec, continue-job, review, adversarial-review, ask, continue or setup (ask and continue give agy
 // no tools). Exit 0 lets the work through; anything else stops it, and the gate's stderr is the reason shown to
-// Claude. A review's diff and a
+// Claude. Exit 1 means "not these folders"; any other exit, a signal or a gate that cannot run is a failure of the
+// gate: it stops the work too, and /agy:setup marks it as a problem. A review's diff and a
 // question's text go to agy inside the prompt, not through any tool, so a PreToolUse hook in agy cannot stop them:
 // this can. Once a machine has a gate file, the plugin fails closed: a file that cannot be read, has no valid
 // command, or a gate that cannot run or times out (it is then killed with SIGKILL) stops everything. Without the file, nothing changes.
@@ -40,6 +41,9 @@ export function gateCommand(file = gateFile()) {
     text = fs.readFileSync(file, "utf8");
   } catch (error) {
     if (error.code === "ENOENT") {
+      if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+        throw new GateError(`the gate file ${file} is a broken link`); // not "no gate": that would fail open
+      }
       return null;
     }
     throw new GateError(`cannot read the gate file ${file}: ${error.message}`);
@@ -57,16 +61,17 @@ export function gateCommand(file = gateFile()) {
   return command;
 }
 
-// {configured, ok, reason, command}: never throws.
+// {configured, ok, broken, reason, command}: never throws. broken: the gate itself failed (it could not run, was
+// killed, or exited with something other than 0 or 1), as opposed to a gate that said no to these folders.
 export function checkGate(paths, { file = gateFile(), action = "", timeoutMs = GATE_TIMEOUT_MS } = {}) {
   let command;
   try {
     command = gateCommand(file);
   } catch (error) {
-    return { configured: true, ok: false, reason: error.message, command: null };
+    return { configured: true, ok: false, broken: true, reason: error.message, command: null };
   }
   if (!command) {
-    return { configured: false, ok: true, reason: "", command: null };
+    return { configured: false, ok: true, broken: false, reason: "", command: null };
   }
   const result = spawnSync(command[0], [...command.slice(1), ...paths.map(String)], {
     encoding: "utf8",
@@ -76,13 +81,13 @@ export function checkGate(paths, { file = gateFile(), action = "", timeoutMs = G
     stdio: ["ignore", "pipe", "pipe"]
   });
   if (result.error) {
-    return { configured: true, ok: false, command, reason: `the gate ${command.join(" ")} could not run: ${result.error.message}` };
+    return { configured: true, ok: false, broken: true, command, reason: `the gate ${command.join(" ")} could not run: ${result.error.message}` };
   }
   if (result.status !== 0) {
     const why = (result.stderr || "").trim() || `it exited with ${result.status ?? result.signal}`;
-    return { configured: true, ok: false, command, reason: why };
+    return { configured: true, ok: false, broken: result.status !== 1, command, reason: why };
   }
-  return { configured: true, ok: true, reason: "", command };
+  return { configured: true, ok: true, broken: false, reason: "", command };
 }
 
 // Throws GateError when the gate stops the work.
