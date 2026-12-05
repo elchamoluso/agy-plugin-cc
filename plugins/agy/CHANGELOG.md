@@ -29,6 +29,9 @@ están en las pruebas.
   (`s/*`), con rangos de llaves (`{r..t}`) o más de 16 opciones, con comodines que lo contienen
   (`/home/*`), tras un `cd` en una subshell, una rama o una tubería (la carpeta de una orden es un
   conjunto de posibles), y en `git grep --no-index` o `--untracked`.
+- `git diff`, `git show`, `git log` con diferencias y `git blame` solo pasan solos con
+  `--no-ext-diff --no-textconv` (hallazgo del codex review): sin ellas, git puede lanzar un diff
+  externo o un filtro `textconv` de su configuración, y un `.gitattributes` del proyecto los activa.
 - `gh api -XPOST` (método pegado) se niega como `-X POST`.
 - Las actualizaciones de una llamada de `agy` ya no borran lo que anunció: `rawInput` se fusiona
   campo a campo y se guardan todas las rutas. Si la orden cambia entre el anuncio y la petición,

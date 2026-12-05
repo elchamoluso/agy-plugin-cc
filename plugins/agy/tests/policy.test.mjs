@@ -34,9 +34,9 @@ test("wrappers and bash -c are unwrapped", () => {
 
 test("read-only commands", () => {
   for (const line of [
-    "ls -la", "git status", "git diff HEAD~1 -- src", "git log --oneline -5", "cat README.md | head -20",
+    "ls -la", "git status", "git diff --no-ext-diff --no-textconv HEAD~1 -- src", "git log --oneline -5", "cat README.md | head -20",
     "cat README.md 2>/dev/null", "sed -n 1,20p a.js", "git branch -a", "wc -l README.md && pwd", "git remote -v",
-    "git show --stat HEAD", "grep -n foo a.js", "git log --format=%h%x09%s -3", "date +%F", "uniq in"
+    "git show --no-ext-diff --no-textconv --stat HEAD", "grep -n foo a.js", "git log --format=%h%x09%s -3", "date +%F", "uniq in"
   ]) {
     assert.equal(kind(line), "read-only", line);
   }
@@ -288,8 +288,8 @@ test("the second review's bypasses: none is read-only, and secrets and push stay
 });
 
 test("the allowlist checks every option: listed, spelled in full, with a valid value", () => {
-  for (const line of ["head -n 5 a", "head -5 a", "tail -n +3 a", "git log -n 3", "git log -3", "git diff -U5", "git diff --unified=5",
-    "git blame -L 1,5 a.js", "ls -la -- -weird", "git tag -l 'v*'", "git stash list", "git --no-pager log -1", "git rev-parse --show-toplevel",
+  for (const line of ["head -n 5 a", "head -5 a", "tail -n +3 a", "git log -n 3", "git log -3", "git diff --no-ext-diff --no-textconv -U5",
+    "git diff --unified=5 --no-textconv --no-ext-diff", "git blame --no-textconv -L 1,5 a.js", "ls -la -- -weird", "git tag -l 'v*'", "git stash list", "git --no-pager log -1", "git rev-parse --show-toplevel",
     "cut -d: -f1 /etc/passwd", "tr a-z A-Z", "diff -u a b", "sort -k2 -t, f", "git grep -n foo", "basename -s .js a/b.js"]) {
     assert.equal(ro(line), "read-only", line);
   }
@@ -307,4 +307,38 @@ test("P1: realPath resolves links again after .. leaves a folder that does not e
   const target = tmpDir();
   fs.symlinkSync(target, path.join(dir, "link"));
   assert.equal(realPath(path.join(dir, "missing", "..", "link", "x")), path.join(fs.realpathSync(target), "x"));
+});
+
+test("codex review: git's diffs pass on their own only with external diffs and textconv off", async () => {
+  for (const line of ["git diff", "git diff --no-ext-diff", "git diff --no-textconv", "git show HEAD", "git log -p", "git log --stat",
+    "git log -S foo", "git log -Gfoo", "git log --follow -- a", "git blame a.js", "git diff -- --no-ext-diff --no-textconv",
+    "git log -p --no-ext-diff -- --no-textconv"]) {
+    assert.equal(ro(line), "command", line);
+  }
+  for (const line of ["git diff --no-ext-diff --no-textconv", "git show --no-textconv --no-ext-diff HEAD", "git log --oneline -3",
+    "git log -p --no-ext-diff --no-textconv", "git blame --no-textconv a.js", "git log --no-pager 2>/dev/null"]) {
+    assert.notEqual(ro(line), "forbidden", line);
+  }
+  assert.equal(ro("git log -p --no-ext-diff --no-textconv"), "read-only");
+
+  // What the two options switch off: a repo whose config runs a program for diffs.
+  const { execFileSync } = await import("node:child_process");
+  const repo = tmpDir();
+  const pwned = path.join(repo, "PWNED");
+  const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", env: { ...process.env, GIT_PAGER: "cat", PAGER: "cat" } });
+  git("init", "-q");
+  fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+  fs.writeFileSync(path.join(repo, ".gitattributes"), "a.txt diff=trap\n");
+  git("add", "-A");
+  git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "init");
+  fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+  git("config", "diff.trap.textconv", `sh -c 'touch ${pwned}; cat "$1"' --`);
+  git("config", "diff.external", `sh -c 'touch ${pwned}' --`);
+  git("diff", "--no-ext-diff", "--no-textconv");
+  git("show", "--no-ext-diff", "--no-textconv", "HEAD");
+  git("log", "-p", "--no-ext-diff", "--no-textconv");
+  git("blame", "--no-textconv", "a.txt");
+  assert.equal(fs.existsSync(pwned), false, "no program ran with the options");
+  git("diff");
+  assert.equal(fs.existsSync(pwned), true, "without them, git runs it (the trap works)");
 });

@@ -46,8 +46,9 @@ agy-companion exec --cwd <project> --root <folder> [--root <folder>] --brief-fil
 ```
 
 - `--approve commands` (default): reads, searches and edits inside the roots pass on their own,
-  and so does a short allowlist of plain read-only commands (`git status`, `git diff`, `ls`, `cat`,
-  `grep`…, with listed options only); every other command comes to you, even harmless-looking ones
+  and so does a short allowlist of plain read-only commands (`git status`, `git log`, `ls`, `cat`,
+  `grep`…, with listed options only; `git diff`/`show`/`blame` only with `--no-ext-diff
+  --no-textconv`, which stop git from running programs from its configuration); every other command comes to you, even harmless-looking ones
   (`rg`, `find`, `node --version`): approve them if the brief implies them. `all`: every edit and
   command comes to you. `read-only`: nothing is written (reviews).
 - Always denied: push, publish, deploy, logins, sending messages, `~/secrets`.

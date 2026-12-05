@@ -155,7 +155,7 @@ El broker responde a cada petición `session/request_permission` según el modo 
 | Leer (`read`, `search`, `think`) | aprobar | aprobar | aprobar |
 | Editar / borrar / mover dentro de `--root` | aprobar | preguntar | negar |
 | Editar / borrar / mover fuera de `--root` | negar | negar | negar |
-| Órdenes de la lista de solo lectura (`git status`/`diff`/`log`/`show`, `ls`, `cat`, `grep`, `head`…) | aprobar | preguntar | aprobar |
+| Órdenes de la lista de solo lectura (`git status`/`log`, `git diff --no-ext-diff --no-textconv`, `ls`, `cat`, `grep`, `head`…) | aprobar | preguntar | aprobar |
 | Otras órdenes y herramientas (incluidas llamadas MCP) | preguntar | preguntar | negar |
 | Prohibido siempre | negar | negar | negar |
 
@@ -175,7 +175,10 @@ una (escritas enteras: las abreviaturas de GNU, como `--ou=`, no valen) y con va
 (sin archivo de salida), `cut`, `tr`, `diff` y `cmp` (dos archivos), `sha*sum`/`md5sum` (sin `-c`),
 y `git` con `--no-pager` y `status`, `diff`, `log`, `show`, `blame`, `ls-files`, `rev-parse`,
 `grep` (sin `--no-index` ni `-O`), `branch` (listar), `describe`, `merge-base`, `rev-list`,
-`remote [-v]`, `tag [-l patrón]` y `stash list` (los formatos sin `%G`, que llama a gpg). Además,
+`remote [-v]`, `tag [-l patrón]` y `stash list` (los formatos sin `%G`, que llama a gpg). `diff`,
+`show`, `log` con diferencias (`-p`, `--stat`, `-S`, `--follow`…) y `blame` solo pasan con
+`--no-ext-diff --no-textconv`: sin ellas, git puede lanzar un diff externo o un filtro `textconv` de
+su configuración, que un `.gitattributes` del proyecto activa. Además,
 la orden se ve entera y se ejecuta tal cual: llamada por su nombre o desde las carpetas del sistema,
 sin envoltorios (`env`, `timeout`, `command`, `bash -c`…), sin asignaciones, sin variables (salvo
 `$HOME`), sin comodines, llaves ni `~usuario`, sin `$(…)`, backticks, `eval` ni comillas `$'…'` o

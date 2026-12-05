@@ -1013,7 +1013,7 @@ const GIT_READ_ONLY = {
   show: { flags: GIT_LOG_FLAGS, digits: true, values: GIT_LOG_VALUES },
   blame: {
     letters: "wMCeslftnc",
-    flags: ["--porcelain", "--line-porcelain", "--root", "--show-name", "--show-number", "--show-email"],
+    flags: ["--porcelain", "--line-porcelain", "--root", "--show-name", "--show-number", "--show-email", "--no-textconv"],
     values: { "-L": ANY, "--date=": ANY }
   },
   "ls-files": {
@@ -1038,6 +1038,21 @@ const GIT_READ_ONLY = {
   "rev-list": { flags: ["--count", "--all", "--no-merges", "--first-parent", "--reverse", "--left-right"], digits: true, values: { "-n": NUM, "--max-count=": NUM, "--since=": ANY, "--until=": ANY } }
 };
 
+// diff, show, log with a diff and blame may run programs from git's configuration: an
+// external diff, or a textconv filter that a .gitattributes in the work tree can switch on.
+// They pass on their own only with both switched off, before any "--".
+const SAFE_DIFF = ["--no-ext-diff", "--no-textconv"];
+const DIFF_VALUE_KEYS = Object.keys(GIT_DIFF_VALUES);
+function showsDiff(args) {
+  return args.some((a) => a === "--follow" || /^-[SG]/.test(a) || GIT_DIFF_FLAGS.includes(a) || DIFF_VALUE_KEYS.some((k) => a.startsWith(k)));
+}
+function diffIsSafe(sub, args) {
+  const end = args.indexOf("--");
+  const options = end === -1 ? args : args.slice(0, end);
+  const needs = sub === "diff" || sub === "show" || (sub === "log" && showsDiff(options)) ? SAFE_DIFF : sub === "blame" ? ["--no-textconv"] : [];
+  return needs.every((f) => options.includes(f));
+}
+
 // git's own options before the subcommand: only these (no -C, -c, --git-dir, --work-tree,
 // --exec-path…). remote, tag and stash only list.
 function gitIsReadOnly(args) {
@@ -1058,7 +1073,7 @@ function gitIsReadOnly(args) {
     case "stash":
       return rest.length === 1 && rest[0] === "list";
     default:
-      return Object.hasOwn(GIT_READ_ONLY, sub) && optionsAre(rest, GIT_READ_ONLY[sub]);
+      return Object.hasOwn(GIT_READ_ONLY, sub) && optionsAre(rest, GIT_READ_ONLY[sub]) && diffIsSafe(sub, rest);
   }
 }
 
