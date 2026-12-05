@@ -5,6 +5,55 @@ Todos los cambios relevantes del plugin `agy` se documentan en este archivo.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue
 [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.1.0] - 2026-12-05
+
+Arreglos de la revisión de `agy` sobre la 1.0.0 (P0 y P1, y las P2 baratas), cada uno con su prueba.
+
+### Seguridad
+
+- La política solo aprueba sola una orden que puede ver entera. El analizador de la shell entiende
+  las comillas `$'…'`, los heredocs sin comillas (que ejecutan `$(…)`), `>&archivo`, `/dev/fd/..` y
+  las comillas sin cerrar; mira dentro de `$(…)`, backticks, `eval`, `env -S`, `npx -c`, `sudo` y
+  `xargs` para las prohibiciones.
+- Ya no pasan por «solo lectura»: `sed` con `e`, `w`, `r` o `-f`; `git` con `-c`, `--config-env`,
+  `--exec-path`, `--output`, `--ext-diff`, `grep -O` o `remote show` sin `-n`; `fd -x/-X`;
+  `rg --pre`; `ag --pager`; `uniq`/`xxd` con salida; `tree -o/-R`; `sort --compress-program/-T`;
+  rutas relativas (`./ls`); asignaciones que cambian la conducta (`PATH=`, `LD_PRELOAD=`,
+  `GIT_EXTERNAL_DIFF=`, `BASH_ENV=`); `npx`/`bunx`/`pnpm dlx`; opciones de `bash` antes de `-c`
+  (`--rcfile`, `-i`) o un script delante; `--version` de cualquier ejecutable; variables.
+- `realPath` resuelve los enlaces simbólicos componente a componente (un enlace colgante cuenta como
+  su destino, y `enlace/..` sube desde el destino).
+- `~/secrets` se protege también tras `cd`, `..`, `./`, comodines, llaves, enlaces, la carpeta de la
+  orden (`Cwd`) y las búsquedas recursivas en carpetas que lo contienen. Las rutas de las
+  herramientas se buscan a cualquier profundidad y en más claves (`SearchDirectory`, `Cwd`…), y
+  `file://` se decodifica.
+- Se niega editar la configuración y los hooks de git (`.git/config`, `.git/hooks`): convertirían
+  un `git status` aprobado en cualquier programa.
+- Una petición `execute` sin la orden ya no se juzga por su título: va a Claude.
+- El texto de `agy` llega a Claude como datos: sin secuencias de escape, una línea por campo, las
+  órdenes de varias líneas sangradas, y el informe y las revisiones entre marcas con una etiqueta
+  aleatoria que `agy` no conoce.
+- `approve` exige los números revisados (`approve <id> 1 2`): ya no hay `all`.
+
+### Corregido
+
+- `cancel`, el límite de tiempo y `SessionEnd` paran también un `agy` colgado al arrancar; un
+  segundo `cancel` no espera la gracia de 10 s; `close` responde la petición pendiente.
+- Ninguna petición se queda abierta: al cancelar, cerrar o arrancar tras un broker muerto se
+  responden, y `status`/`wait` solo las muestran mientras el trabajo corre.
+- La primera respuesta gana entre Claude y el tiempo de espera del broker.
+- Un solo broker por trabajo (`broker.lock`); `continue --job` comprueba que el broker lee el
+  mensaje, lo relanza si se estaba cerrando y descarta un `control.json` viejo.
+- La petición de permiso se juzga con lo que dijo antes la notificación `tool_call`.
+- Parar `/agy:review` para su trabajo y `agy`; `cancel` y `SessionEnd` terminan un `agy` huérfano;
+  al cerrar se terminan también los procesos que `agy` dejó en su grupo; `/agy:setup` no deja un
+  `agy acp` vivo.
+- `/agy:cancel` cierra un trabajo en pausa; `followUps` vuelve a cero en cada mensaje de Claude; el
+  nivel de pensamiento se aplica tras cambiar de modelo; un mensaje ACP `null` no tumba el broker;
+  `usage --check` y `--effort` se validan antes de arrancar; `exec` sale con 1 si el broker se
+  pierde; el enlace `agy-companion` se escribe de forma atómica, nunca a través de un enlace
+  simbólico, y con la ruta entre comillas simples.
+
 ## [1.0.0] - 2026-12-04
 
 ### Añadido

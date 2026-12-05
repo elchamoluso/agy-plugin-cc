@@ -57,3 +57,14 @@ test("closing rejects what is pending and refuses new requests", async () => {
   await assert.rejects(conn.request("x", {}), /connection closed/);
   assert.equal(conn.closed, true);
 });
+
+test("JSON that is not a message (null, a number, a list) is garbage, not a crash", async () => {
+  const { conn, toClient } = pair();
+  const garbage = [];
+  conn.on("garbage", (line) => garbage.push(line));
+  for (const line of ["null", "42", "[1,2]", "\"text\""]) {
+    toClient.write(`${line}\n`);
+  }
+  await tick();
+  assert.deepEqual(garbage, ["null", "42", "[1,2]", "\"text\""]);
+});

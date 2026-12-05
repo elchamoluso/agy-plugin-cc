@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 
-import { countPreToolUse } from "../scripts/lib/job-commands.mjs";
+import { countPreToolUse, writeLink } from "../scripts/lib/job-commands.mjs";
+import { listJobs, processAlive } from "../scripts/lib/jobs.mjs";
 import { COMPANION, FAKE_AGY, fakeLog, scenario, tmpDir, waitFor } from "./helpers.mjs";
 
 const base = tmpDir("agy-review-");
@@ -57,7 +58,7 @@ test("review: a read-only job that explores, is denied writes, and prints agy's 
   ]);
   const r = await companion(["review", "--effort low mira el estilo"], env, { cwd: repo });
   assert.equal(r.code, 0, r.stderr + r.stdout);
-  assert.match(r.stdout, /^Revisión: P2 app\.js:1 — el comentario sobra\.\n/);
+  assert.match(r.stdout, /^<<<agy-text ([0-9a-f]{8}): [^\n]*>>>\nRevisión: P2 app\.js:1 — el comentario sobra\.\n<<<end agy-text \1>>>\n/);
   assert.match(r.stdout, /\[agy-companion\] review done · .* · job \S+ · 1 action\(s\) denied by the read-only policy/);
   const [brief, followUp] = prompts(env);
   assert.match(brief, /Review the changes in this repository: working tree of main/);
@@ -119,7 +120,7 @@ test("setup checks agy without spending quota and manages the command link", asy
   assert.equal(fakeLog(env.FAKE_AGY_LOG).filter((e) => e.in?.method === "session/new").length, 0);
 
   const link = path.join(env.AGY_COMPANION_BIN_DIR, "agy-companion");
-  assert.match(fs.readFileSync(link, "utf8"), new RegExp(`exec node "${COMPANION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" "\\$@"`));
+  assert.match(fs.readFileSync(link, "utf8"), new RegExp(`exec node '${COMPANION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}' "\\$@"`));
   assert.equal(fs.statSync(link).mode & 0o777, 0o755);
   const viaLink = execFileSync(link, ["usage"], { env: { ...process.env, ...env } }).toString();
   assert.match(viaLink, /Gemini Models · Weekly Limit Remaining: 90%/);
@@ -158,4 +159,35 @@ test("PreToolUse hooks are found at the top, under hooks, or under a named group
   assert.equal(countPreToolUse({ hooks: { PreToolUse: entry } }), 1);
   assert.equal(countPreToolUse({ kit: { SessionStart: [], PreToolUse: entry }, other: { PreToolUse: [...entry, ...entry] } }), 3);
   assert.equal(countPreToolUse(null), 0);
+});
+
+test("P1: stopping a review stops its job and agy", async () => {
+  const repo = repoWithChange();
+  const env = environment([[{ say: "reading…" }, { hang: true }]]);
+  const child = spawn(process.execPath, [COMPANION, "review"], { cwd: repo, env: { ...process.env, ...env }, stdio: "ignore" });
+  await waitFor(() => fakeLog(env.FAKE_AGY_LOG).some((e) => e.in?.method === "session/prompt"), { what: "the review started" });
+  child.kill("SIGTERM");
+  process.env.AGY_PLUGIN_DATA = env.AGY_PLUGIN_DATA;
+  const [job] = await waitFor(() => {
+    const jobs = listJobs();
+    return jobs.length && ["cancelled", "done"].includes(jobs[0].status) && jobs;
+  }, { timeout: 15_000, what: "the job stopped" });
+  assert.equal(job.status, "cancelled");
+  const agy = fakeLog(env.FAKE_AGY_LOG).find((e) => e.argv?.[0] === "acp");
+  await waitFor(() => !processAlive(agy.pid, ""), { what: "agy gone" });
+});
+
+test("P3: the command link is never written through a symlink, nor with a quoted path that breaks", () => {
+  const dir = tmpDir("agy-bin-");
+  process.env.AGY_COMPANION_BIN_DIR = dir;
+  const target = path.join(dir, "elsewhere");
+  fs.symlinkSync(target, path.join(dir, "agy-companion"));
+  assert.equal(writeLink("/x/agy-companion.mjs").state, "foreign");
+  assert.equal(fs.existsSync(target), false);
+  fs.rmSync(path.join(dir, "agy-companion"));
+  assert.equal(writeLink("/odd/it's $HOME `x`/agy-companion.mjs").state, "created");
+  const out = execFileSync("sh", ["-n", path.join(dir, "agy-companion")]); // parses
+  assert.equal(String(out), "");
+  assert.match(fs.readFileSync(path.join(dir, "agy-companion"), "utf8"), /exec node '\/odd\/it'\\''s \$HOME `x`\/agy-companion\.mjs' "\$@"/);
+  delete process.env.AGY_COMPANION_BIN_DIR;
 });

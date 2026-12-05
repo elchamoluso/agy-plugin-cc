@@ -92,6 +92,10 @@ export class AcpConnection extends EventEmitter {
       this.emit("garbage", line);
       return;
     }
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      this.emit("garbage", line); // valid JSON, but not a message (null, a number, a list)
+      return;
+    }
     this.emit("message", { direction: "in", message });
 
     // A response to one of our requests.

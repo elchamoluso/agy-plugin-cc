@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 // A scripted stand-in for `agy acp`, for the tests. The scenario comes from the JSON file in
-// FAKE_AGY_SCENARIO: { "turns": [[step, …], …], "exitOnStart"?: code }. One list of steps per
-// prompt; extra prompts just get "ok". Steps:
+// FAKE_AGY_SCENARIO: { "turns": [[step, …], …], "exitOnStart"?: code, "hangOn"?: method,
+// "modelResetsEffort"?: true }. One list of steps per prompt; extra prompts just get "ok". Steps:
 //   { "say": "text" }
-//   { "tool": { "id", "title", "kind", "rawInput", "locations" }, "permission": true, "onDeny": "end"|"continue" }
-//   { "sleep": ms }   { "hang": true }   { "plan": [ … ] }   { "exit": code }
+//   { "tool": { "id", "title", "kind", "rawInput", "locations" }, "permission": true, "onDeny": "end"|"continue",
+//     "bareRequest"?: true (the permission request carries only the toolCallId) }
+//   { "sleep": ms }   { "hang": true }   { "stubborn": true } (hangs, ignoring session/cancel)
+//   { "plan": [ … ] }   { "exit": code }
 // Every message it receives is appended to FAKE_AGY_LOG (with the argv first).
 
 import fs from "node:fs";
@@ -92,6 +94,8 @@ async function runPrompt(sessionId) {
       while (!cancelled) {
         await sleep(20);
       }
+    } else if (step.stubborn) {
+      await new Promise(() => {});
     } else if (step.exit !== undefined) {
       process.exit(step.exit);
     } else if (step.tool) {
@@ -100,7 +104,7 @@ async function runPrompt(sessionId) {
       if (step.permission) {
         const answer = await request("session/request_permission", {
           sessionId,
-          toolCall: { toolCallId: t.id, title: t.title, kind: t.kind, rawInput: t.rawInput, locations: t.locations },
+          toolCall: step.bareRequest ? { toolCallId: t.id } : { toolCallId: t.id, title: t.title, kind: t.kind, rawInput: t.rawInput, locations: t.locations },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
             { optionId: "allow_always", name: "Always", kind: "allow_always" },
@@ -136,6 +140,9 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
     return;
   }
   const { id, method, params } = message;
+  if (scenario.hangOn === method) {
+    return; // never answers
+  }
   switch (method) {
     case "initialize":
       send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
@@ -147,9 +154,15 @@ readline.createInterface({ input: process.stdin }).on("line", async (line) => {
       update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "REPLAYED HISTORY" } });
       send({ id, result: { configOptions: CONFIG } });
       break;
-    case "session/set_config_option":
-      send({ id, result: { configOptions: CONFIG } });
+    case "session/set_config_option": {
+      // Like agy: a new model comes with its own default thinking level.
+      const config = structuredClone(CONFIG);
+      if (scenario.modelResetsEffort && params.configId === "model") {
+        config.find((o) => o.id === "thought_level").currentValue = "medium";
+      }
+      send({ id, result: { configOptions: config } });
       break;
+    }
     case "session/prompt": {
       const stopReason = await runPrompt(params.sessionId);
       send({ id, result: { stopReason } });

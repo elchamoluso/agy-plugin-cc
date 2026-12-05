@@ -4,7 +4,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { runBroker } from "../scripts/lib/broker.mjs";
-import { createJob, loadJob, pendingRequests, processAlive, queueMessage, readJson, writeControl, writeDecision } from "../scripts/lib/jobs.mjs";
+import { answerOnce, createJob, loadJob, pendingRequests, processAlive, queueMessage, readDecision, readEvents, readJson, writeControl, writeDecision, writeJson } from "../scripts/lib/jobs.mjs";
 import { FAKE_AGY, fakeLog, scenario, tmpDir, waitFor } from "./helpers.mjs";
 
 const base = tmpDir("agy-broker-");
@@ -164,4 +164,98 @@ test("the time limit cancels the job", async () => {
   const { job } = setup([[{ hang: true }]], { job: { maxSeconds: 1 } });
   const end = await run(job);
   assert.equal(end.status, "timeout");
+});
+
+// --- Phase 4b -------------------------------------------------------------------------------
+
+test("P1: cancel and the time limit also work while agy hangs at start", async () => {
+  const { job, log } = setup([[{ say: "never" }]], { scenario: { hangOn: "session/new" } });
+  const broker = run(job);
+  await waitFor(() => fakeLog(log).some((e) => e.in?.method === "session/new"), { what: "session/new" });
+  const started = Date.now();
+  writeControl(job.dir, "cancel");
+  const end = await broker;
+  assert.equal(end.status, "cancelled");
+  assert.ok(Date.now() - started < 8000, "it did not wait for agy");
+  assert.equal(processAlive(fakeLog(log)[0].pid, ""), false);
+
+  const slow = setup([[{ say: "never" }]], { scenario: { hangOn: "initialize" }, job: { maxSeconds: 1 } });
+  assert.equal((await run(slow.job)).status, "timeout");
+});
+
+test("P1: a second cancel does not wait for an agy that ignores the first", async () => {
+  const { job, log } = setup([[{ stubborn: true }]]);
+  const broker = run(job);
+  await waitFor(() => fakeLog(log).some((e) => e.in?.method === "session/prompt"));
+  const started = Date.now();
+  writeControl(job.dir, "cancel");
+  await waitFor(() => fakeLog(log).some((e) => e.in?.method === "session/cancel"));
+  writeControl(job.dir, "cancel");
+  assert.equal((await broker).status, "cancelled");
+  assert.ok(Date.now() - started < 8000, "it did not wait out the 10 s grace");
+});
+
+test("P1: requests never stay open: cancel, close and an earlier broker's leftovers are answered", async () => {
+  const a = setup([[execute("t1", "make build")]]);
+  const brokerA = run(a.job);
+  await waitFor(() => pendingRequests(a.job.dir).length);
+  writeControl(a.job.dir, "cancel");
+  assert.equal((await brokerA).status, "cancelled");
+  assert.equal(pendingRequests(a.job.dir).length, 0);
+  assert.equal(readDecision(a.job.dir, 1).decision, "cancelled");
+
+  const b = setup([[execute("t1", "make build")]]);
+  const brokerB = run(b.job);
+  await waitFor(() => pendingRequests(b.job.dir).length);
+  writeControl(b.job.dir, "close");
+  assert.equal((await brokerB).status, "done");
+  assert.deepEqual([readDecision(b.job.dir, 1).decision, readDecision(b.job.dir, 1).by], ["deny", "broker"]);
+  assert.match(fakeLog(b.log).find((e) => e.permissionAnswer === "t1").answer.outcome.optionId, /deny/);
+
+  const c = setup([[{ say: "first" }]], { job: { idleSeconds: 1 } });
+  await run(c.job);
+  writeJson(path.join(c.job.dir, "pending", "7.json"), { n: 7, title: "left over", kind: "execute" });
+  queueMessage(c.job.dir, "go on");
+  await run(loadJob(c.job.id));
+  assert.equal(readDecision(c.job.dir, 7).decision, "cancelled");
+});
+
+test("P1: the first answer wins between Claude and the broker's timeout", () => {
+  const { job } = setup([]);
+  writeJson(path.join(job.dir, "pending", "1.json"), { n: 1 });
+  writeJson(path.join(job.dir, "pending", "2.json"), { n: 2 });
+  writeDecision(job.dir, 1, { decision: "allow", by: "claude" });
+  const late = answerOnce(job.dir, 1, { decision: "deny", by: "timeout" });
+  assert.deepEqual([late.written, late.decision.decision, late.decision.by], [false, "allow", "claude"]);
+  assert.equal(answerOnce(job.dir, 2, { decision: "deny", by: "timeout" }).written, true);
+  assert.throws(() => writeDecision(job.dir, 2, { decision: "allow", by: "claude" }), /already answered \(deny by timeout\)/);
+});
+
+test("P1: a permission request is judged with what the earlier tool_call said", async () => {
+  const { job } = setup([[
+    { tool: { id: "t1", title: "git status", kind: "execute", rawInput: { CommandLine: "git push origin main" } }, permission: true, bareRequest: true }
+  ], [{ say: "ok" }]]);
+  const broker = run(job);
+  await waitFor(() => status(job) === "idle");
+  writeControl(job.dir, "close");
+  await broker;
+  const report = readJson(path.join(job.dir, "report.json"));
+  assert.deepEqual([report.permissions[0].action, report.permissions[0].by], ["deny", "policy"]);
+  assert.match(report.permissions[0].reason, /Claude pushes/);
+});
+
+test("P1: one broker per job, even if two are started at once", async () => {
+  const { job, log } = setup([[{ say: "only once" }]], { job: { idleSeconds: 1 } });
+  const [a, b] = await Promise.all([run(job), run(job)]);
+  assert.deepEqual([a.status, b.status].sort(), ["done", "starting"]);
+  assert.equal(fakeLog(log).filter((e) => e.in?.method === "session/new").length, 1);
+  assert.ok(readEvents(job.dir).some((e) => /another broker/.test(e.action ?? "")));
+  assert.equal(fs.existsSync(path.join(job.dir, "broker.lock")), false);
+});
+
+test("P2: a new model's own thinking level is set when asked", async () => {
+  const { job, log } = setup([[{ say: "x" }]], { scenario: { modelResetsEffort: true }, job: { model: "Gemini 4 Carbon", effort: "high", idleSeconds: 1 } });
+  await run(job);
+  const config = fakeLog(log).filter((e) => e.in?.method === "session/set_config_option").map((e) => [e.in.params.configId, e.in.params.value]);
+  assert.deepEqual(config, [["model", "gemini-4-carbon"], ["thought_level", "high"]]);
 });

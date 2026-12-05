@@ -8,6 +8,7 @@
 //   decisions/<n>.json  Claude's answers (written by the companion)
 //   inbox/<t>.json      follow-up messages for agy (written by the companion)
 //   control.json        "cancel" or "close" (written by the companion)
+//   broker.lock         the pid of the broker that runs the job (one at a time)
 //   agy.log, agy-stderr.txt, broker.log
 //
 // Every write is atomic (temp file + rename), so a reader never sees half a file.
@@ -164,9 +165,9 @@ export function listJobs() {
   }
   return names
     .filter((name) => ID.test(name))
-    .map((name) => readJson(path.join(jobsRoot(), name, "job.json")))
-    .filter(Boolean)
-    .map((job) => ({ ...job, dir: path.join(jobsRoot(), job.id) }))
+    .map((name) => ({ name, job: readJson(path.join(jobsRoot(), name, "job.json")) }))
+    .filter(({ job }) => job && typeof job === "object")
+    .map(({ name, job }) => ({ ...job, id: job.id ?? name, dir: path.join(jobsRoot(), name) }))
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
@@ -199,27 +200,44 @@ export function readDecision(dir, n) {
   return readJson(path.join(dir, "decisions", `${n}.json`));
 }
 
-// decision: { decision: "allow"|"deny", reason?, by? }
-export function writeDecision(dir, n, decision) {
-  if (!fs.existsSync(path.join(dir, "pending", `${n}.json`))) {
-    throw new Error(`Job has no approval request #${n}`);
-  }
+// The first answer to request #n wins, whoever gives it (Claude, the broker's timeout, a
+// cancel): a hard link cannot replace an existing file. Returns { written, decision }, where
+// decision is the answer that stands.
+// decision: { decision: "allow"|"deny"|"cancelled", reason?, by? }
+export function answerOnce(dir, n, decision) {
   const file = path.join(dir, "decisions", `${n}.json`);
-  if (fs.existsSync(file)) {
-    throw new Error(`Approval request #${n} was already answered`);
-  }
-  // wx: whoever writes first wins, even if two answers race.
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, `${JSON.stringify({ at: new Date().toISOString(), ...decision })}\n`);
+  const record = { at: new Date().toISOString(), ...decision };
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(record)}\n`);
   try {
     fs.linkSync(tmp, file);
+    return { written: true, decision: record };
   } catch (error) {
     if (error.code === "EEXIST") {
-      throw new Error(`Approval request #${n} was already answered`);
+      return { written: false, decision: readDecision(dir, n) ?? { decision: "?" } };
     }
     throw error;
   } finally {
     fs.rmSync(tmp, { force: true });
+  }
+}
+
+export function writeDecision(dir, n, decision) {
+  if (!fs.existsSync(path.join(dir, "pending", `${n}.json`))) {
+    throw new Error(`Job has no approval request #${n}`);
+  }
+  const { written, decision: standing } = answerOnce(dir, n, decision);
+  if (!written) {
+    throw new Error(`Approval request #${n} was already answered (${standing.decision} by ${standing.by ?? "?"})`);
+  }
+  return standing;
+}
+
+// Answers every request still open, so none is left waiting after its broker is gone.
+export function closePending(dir, reason) {
+  for (const p of pendingRequests(dir)) {
+    answerOnce(dir, p.n, { decision: "cancelled", by: "broker", reason });
   }
 }
 
@@ -260,13 +278,47 @@ export function writeControl(dir, action) {
   writeJson(path.join(dir, "control.json"), { at: new Date().toISOString(), action });
 }
 
+// Moved aside before it is read, so a request written meanwhile is not deleted unread.
 export function takeControl(dir) {
   const file = path.join(dir, "control.json");
-  const control = readJson(file);
-  if (control) {
+  const taken = `${file}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.taken`;
+  try {
+    fs.renameSync(file, taken);
+  } catch {
+    return null;
+  }
+  const control = readJson(taken);
+  fs.rmSync(taken, { force: true });
+  return control?.action ?? null;
+}
+
+// One broker per job: two `continue --job` at once must not start two. Returns false when
+// another live broker holds the job.
+export function lockBroker(dir) {
+  const file = path.join(dir, "broker.lock");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      fs.writeFileSync(file, `${process.pid}\n`, { flag: "wx" });
+      return Number.parseInt(readText(file), 10) === process.pid;
+    } catch (error) {
+      if (error.code !== "EEXIST") {
+        throw error;
+      }
+      const other = Number.parseInt(readText(file), 10);
+      if (other === process.pid || processAlive(other, dir)) {
+        return false;
+      }
+      fs.rmSync(file, { force: true }); // left by a broker that died
+    }
+  }
+  return false;
+}
+
+export function unlockBroker(dir) {
+  const file = path.join(dir, "broker.lock");
+  if (Number.parseInt(readText(file), 10) === process.pid) {
     fs.rmSync(file, { force: true });
   }
-  return control?.action ?? null;
 }
 
 // Is pid alive and (where /proc exists) running something that mentions marker?

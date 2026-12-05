@@ -123,7 +123,8 @@ y `session-end` (además de `ask`, `continue`, `models`, `review`, `adversarial-
    las reglas del trabajo al prompt de sistema y aplica el modelo y nivel de pensamiento elegidos.
 3. **Supervisión**: la política del broker resuelve lo rutinario y escala el resto escribiendo una
    petición pendiente. Claude espera con `agy-companion wait <id>` en segundo plano y responde con
-   `approve <id> <n|all>` o `deny <id> <n> "<motivo>"`.
+   `approve <id> <n> [<n>…]` (los números que ha revisado; no hay `all`, para no aprobar una
+   petición que llegó después de mirar) o `deny <id> <n> "<motivo>"`.
 4. **Verificación y correcciones**: al terminar el turno (`idle`), Claude lee `result <id>` y
    verifica el código y las pruebas por su cuenta. Puede enviar hasta **dos** rondas de corrección
    con `continue --job <id> "<mensaje>"` (si el broker ya cerró por inactividad, lo relanza y
@@ -158,12 +159,20 @@ El broker responde a cada petición `session/request_permission` según el modo 
 | Otras órdenes y herramientas (incluidas llamadas MCP) | preguntar | preguntar | negar |
 | Prohibido siempre | negar | negar | negar |
 
-Siempre se niegan: `git push`, publicación de paquetes (`npm`/`pnpm`/`yarn`/`cargo`/`gem`/`twine`),
-operaciones de escritura con `gh`, despliegues (`wrangler`, `vercel`, `firebase`, `netlify`, `fly`,
-`gcloud`, `cf`, `railway`, `heroku`), logins (`login`, `gcloud init`), envío de correo o mensajes,
-cualquier lectura o escritura en `~/secrets`, y `switch_mode`. Las líneas con sustitución de
-comandos (`$(…)`), backticks, `eval` o redirecciones de escritura nunca se clasifican como de solo
-lectura.
+Siempre se niegan: `git push`, publicación de paquetes (`npm`/`pnpm`/`yarn`/`cargo`/`gem`/`twine`,
+`docker push`), operaciones de escritura con `gh` (también `gh api` con método o campos),
+despliegues (`wrangler`, `vercel`, `firebase`, `netlify`, `fly`, `gcloud`, `cf`, `railway`, `heroku`,
+`clasp push`), logins, envío de correo o mensajes, editar la configuración o los hooks de git
+(`.git/config`, `.git/hooks`), cualquier lectura o escritura en `~/secrets` (también tras `cd`,
+`..`, comodines, llaves, enlaces simbólicos o búsquedas recursivas que lo contienen) y
+`switch_mode`. Se buscan también dentro de `bash -c`, `eval`, `$(…)`, `npx`, `sudo` y `xargs`.
+
+Una orden solo es «de solo lectura» si se ve entera: cada parte es una herramienta conocida, con
+opciones que no escriben ni lanzan otros programas (`sed` solo con guiones que imprimen, `git` sin
+`-c` ni `--output`, `fd` sin `-x`, `rg` sin `--pre`…), llamada por su nombre o desde las carpetas
+del sistema, sin variables, sin asignaciones que cambien su conducta (`PATH=`, `LD_PRELOAD=`…) y sin
+`$(…)`, backticks, `eval`, `npx`, comillas `$'…'` ni redirecciones de escritura. Lo demás va a
+Claude. Una petición `execute` que no trae la orden no se juzga por su título: va a Claude.
 
 El broker elige siempre `allow_once`, nunca `allow_always`, para no grabar reglas permanentes en la
 configuración de `agy`. Cuando una acción se niega, `agy` cierra su turno actual y el broker le

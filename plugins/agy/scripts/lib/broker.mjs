@@ -15,9 +15,12 @@ import { spawn } from "node:child_process";
 import { AcpConnection, AcpError } from "./acp.mjs";
 import { decide, toolPaths } from "./policy.mjs";
 import {
+  answerOnce,
   appendEvent,
+  closePending,
   lastRequestNumber,
   loadJob,
+  lockBroker,
   pendingRequests,
   readDecision,
   readJson,
@@ -25,10 +28,11 @@ import {
   saveJob,
   takeControl,
   takeMessage,
+  unlockBroker,
   writeJson
 } from "./jobs.mjs";
 
-export const PLUGIN_VERSION = "1.0.0";
+export const PLUGIN_VERSION = "1.1.0";
 const MAX_FOLLOWUPS = 5;
 const CANCEL_GRACE_MS = 10_000;
 const MAX_TOOLS_KEPT = 500;
@@ -51,6 +55,23 @@ function killGroup(pid, signal) {
   }
 }
 
+// The group's other members only (agy has exited): no fallback to the bare pid, which the
+// system may already have given to another process.
+function killLeftovers(pid) {
+  if (Number.isInteger(pid)) {
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      // no one left
+    }
+  }
+}
+
+// The fields of an ACP tool call that are set (a ToolCallUpdate leaves out what it does not change).
+function setFields(call) {
+  return Object.fromEntries(["kind", "title", "rawInput", "locations"].filter((k) => call?.[k] !== undefined && call?.[k] !== null).map((k) => [k, call[k]]));
+}
+
 function clip(text, max) {
   const value = String(text ?? "");
   return value.length > max ? `${value.slice(0, max)}…` : value;
@@ -71,7 +92,21 @@ export function followUpText(rejections) {
 }
 
 export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
-  let job = loadJob(dirOrId);
+  const job = loadJob(dirOrId);
+  const dir = job.dir;
+  if (!lockBroker(dir)) {
+    appendEvent(dir, { type: "broker", action: "not started: another broker runs this job", pid: process.pid });
+    return job;
+  }
+  try {
+    return await brokerBody(job, pollMs);
+  } finally {
+    unlockBroker(dir);
+  }
+}
+
+async function brokerBody(startJob, pollMs) {
+  let job = startJob;
   const dir = job.dir;
   const save = (patch) => {
     job = saveJob({ ...job, ...patch });
@@ -98,7 +133,9 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   };
 
   const resuming = Boolean(job.sessionId);
-  save({ status: "starting", brokerPid: process.pid, error: null, endedAt: null });
+  // Requests an earlier broker left open can no longer be answered to agy.
+  closePending(dir, "left open by an earlier broker");
+  save({ status: "starting", brokerPid: process.pid, pending: 0, error: null, endedAt: null });
   event({ type: "broker", action: resuming ? "resume" : "start", pid: process.pid });
 
   // --- agy ---------------------------------------------------------------------------
@@ -128,17 +165,32 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   });
 
   // --- stop requests (control.json, signals, the time limit) ---------------------------
+  // "close" ends the job after the current step; "cancel" and "timeout" stop it now.
   let stop = null; // "close" | "cancel" | "timeout"
   let sessionId = job.sessionId;
+  let starting = true; // initialize, session/new or load, config: agy may hang there
   let promptInFlight = false;
+  let shuttingDown = false;
   let graceTimer = null;
   const requestStop = (kind) => {
     if (stop === "cancel" || stop === "timeout") {
+      if (kind === "cancel" && !shuttingDown) {
+        // Asked again: stop waiting for agy.
+        event({ type: "control", action: "kill", reason: "cancel requested again" });
+        killGroup(child.pid, "SIGKILL");
+        conn.close(new AcpError("cancelled"));
+      }
       return;
     }
     stop = kind;
     event({ type: "control", action: kind });
-    if (kind !== "close" && promptInFlight && sessionId) {
+    if (kind === "close" || shuttingDown) {
+      return;
+    }
+    if (starting) {
+      // Nothing to cancel yet: drop the connection, which ends the pending request.
+      conn.close(new AcpError(`${kind} while agy was starting`));
+    } else if (promptInFlight && sessionId) {
       conn.notify("session/cancel", { sessionId });
       graceTimer = setTimeout(() => {
         if (promptInFlight) {
@@ -165,12 +217,27 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   let replaying = false;
   let currentTurn = null;
   let lastActivitySaved = 0;
+  // What agy said about each tool call, so a permission request that leaves fields out is
+  // judged with all of them.
+  const calls = new Map();
+  const remember = (u) => {
+    if (!u.toolCallId) {
+      return;
+    }
+    calls.set(u.toolCallId, { ...(calls.get(u.toolCallId) ?? {}), ...setFields(u) });
+    if (calls.size > MAX_TOOLS_KEPT) {
+      calls.delete(calls.keys().next().value);
+    }
+  };
   conn.onNotification((method, params) => {
     if (method !== "session/update" || replaying) {
       return;
     }
     const u = params.update ?? {};
     const id = u.toolCallId;
+    if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
+      remember(u);
+    }
     switch (u.sessionUpdate) {
       case "agent_message_chunk":
         if (currentTurn) {
@@ -231,6 +298,8 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   let requestCounter = lastRequestNumber(dir);
   const undecided = () => pendingRequests(dir).length;
 
+  // Every way out writes the answer with answerOnce, so the file on disk always says what
+  // agy was told, even when Claude answers at the same moment.
   async function waitDecision(n) {
     const limit = Date.now() + job.askTimeoutSeconds * 1000;
     while (true) {
@@ -239,11 +308,15 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
         return decision;
       }
       if (stop === "cancel" || stop === "timeout" || conn.closed) {
-        return { cancelled: true };
+        const r = answerOnce(dir, n, { decision: "cancelled", by: "broker", reason: `job ${stop ?? "ended"}` });
+        return r.written ? { cancelled: true } : r.decision;
+      }
+      if (stop === "close") {
+        return answerOnce(dir, n, { decision: "deny", by: "broker", reason: "The job is closing: no one will answer this request." }).decision;
       }
       if (Date.now() > limit) {
-        writeJson(path.join(dir, "decisions", `${n}.json`), { at: new Date().toISOString(), decision: "deny", by: "timeout" });
-        return { timeout: true };
+        const r = answerOnce(dir, n, { decision: "deny", by: "timeout" });
+        return r.written ? { timeout: true } : r.decision;
       }
       await sleep(pollMs);
     }
@@ -253,7 +326,8 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
     if (method !== "session/request_permission") {
       throw Object.assign(new Error(`not supported: ${method}`), { code: -32601 });
     }
-    const toolCall = params.toolCall ?? {};
+    const asked = params.toolCall ?? {};
+    const toolCall = { ...asked, ...(calls.get(asked.toolCallId) ?? {}), ...setFields(asked) };
     const options = params.options ?? [];
     const pick = (allow) =>
       options.find((o) => o.kind === (allow ? "allow_once" : "reject_once")) ??
@@ -288,7 +362,7 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
       save({ status: "waiting", pending: undecided() });
       event({ type: "ask", n, title, kind });
       const decision = await waitDecision(n);
-      if (decision.cancelled) {
+      if (decision.cancelled || decision.decision === "cancelled") {
         report.permissions.push({ n, title, kind, command, action: "cancelled", by: "broker", at: new Date().toISOString() });
         persistReport();
         return { outcome: { outcome: "cancelled" } };
@@ -358,11 +432,12 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
 
   async function applyConfig(configOptions) {
     const applied = {};
+    let current = configOptions ?? [];
     for (const [configId, value] of [["model", job.model], ["thought_level", job.effort]]) {
       if (!value) {
         continue;
       }
-      const option = (configOptions ?? []).find((o) => o.id === configId);
+      const option = current.find((o) => o.id === configId);
       let resolved = value;
       if (option?.options?.length) {
         const wanted = String(value).toLowerCase();
@@ -374,7 +449,10 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
         resolved = match.value;
       }
       if (option?.currentValue !== resolved) {
-        await conn.request("session/set_config_option", { sessionId, configId, value: resolved });
+        const changed = await conn.request("session/set_config_option", { sessionId, configId, value: resolved });
+        if (Array.isArray(changed?.configOptions)) {
+          current = changed.configOptions; // a new model brings its own thinking levels
+        }
       }
       applied[configId] = resolved;
     }
@@ -415,6 +493,7 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
       event({ type: "session", action: "created", sessionId });
     }
     await applyConfig(configOptions);
+    starting = false;
 
     let next = resuming ? takeMessage(dir) : readText(path.join(dir, "brief.md"));
     let origin = resuming ? "claude" : "brief";
@@ -437,6 +516,7 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
       persistReport();
       next = await waitMessage();
       origin = "claude";
+      followUps = 0;
       if (!next) {
         break;
       }
@@ -446,6 +526,7 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   }
 
   // --- shutdown ------------------------------------------------------------------------
+  shuttingDown = true;
   // On a failure, give agy's exit a moment to arrive: its stdout closes first.
   if (failure && !agyExit) {
     await Promise.race([exited, sleep(500)]);
@@ -469,6 +550,7 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   if (!agyExit) {
     killGroup(child.pid, "SIGKILL");
   }
+  killLeftovers(child.pid); // what agy started in the background (its process group)
 
   let status = "done";
   if (stop === "cancel") {
@@ -482,6 +564,7 @@ export async function runBroker(dirOrId, { pollMs = 400 } = {}) {
   const error = status === "failed"
     ? [[diedOnItsOwn, failure?.message].filter(Boolean).join(": "), stderrTail].filter(Boolean).join("\n")
     : null;
+  closePending(dir, `job ${status}`);
   save({ status, pending: 0, agyPid: null, endedAt: new Date().toISOString(), error });
   event({ type: "broker", action: "end", status, error: error ? clip(error, 500) : undefined });
   persistReport();
