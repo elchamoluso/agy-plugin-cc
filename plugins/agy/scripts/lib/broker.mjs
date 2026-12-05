@@ -32,9 +32,10 @@ import {
   writeJson
 } from "./jobs.mjs";
 
-export const PLUGIN_VERSION = "1.1.0";
+export const PLUGIN_VERSION = "1.2.0";
 const MAX_FOLLOWUPS = 5;
 const CANCEL_GRACE_MS = 10_000;
+const REPEAT_MS = 2000; // a cancel within this time of the first is the same one
 const MAX_TOOLS_KEPT = 500;
 const OUTPUT_PREVIEW = 400;
 
@@ -70,6 +71,27 @@ function killLeftovers(pid) {
 // The fields of an ACP tool call that are set (a ToolCallUpdate leaves out what it does not change).
 function setFields(call) {
   return Object.fromEntries(["kind", "title", "rawInput", "locations"].filter((k) => call?.[k] !== undefined && call?.[k] !== null).map((k) => [k, call[k]]));
+}
+
+// What we know of a tool call after an update. An update may send rawInput or locations in
+// part, or empty: nothing already reported is dropped. rawInput is merged field by field
+// (the newer value wins), and every location reported is kept, so the policy sees them all.
+export function mergeCall(prev = {}, next = {}) {
+  const merged = { ...prev, ...setFields(next) };
+  const isObject = (v) => v && typeof v === "object" && !Array.isArray(v);
+  if (isObject(prev.rawInput)) {
+    merged.rawInput = isObject(next?.rawInput) ? { ...prev.rawInput, ...next.rawInput } : prev.rawInput;
+  }
+  const seen = new Set();
+  const locations = [...(Array.isArray(prev.locations) ? prev.locations : []), ...(Array.isArray(next?.locations) ? next.locations : [])]
+    .filter((l) => {
+      const key = JSON.stringify(l);
+      return seen.has(key) ? false : seen.add(key);
+    });
+  if (locations.length) {
+    merged.locations = locations;
+  }
+  return merged;
 }
 
 function clip(text, max) {
@@ -172,9 +194,12 @@ async function brokerBody(startJob, pollMs) {
   let promptInFlight = false;
   let shuttingDown = false;
   let graceTimer = null;
+  let stopAt = 0;
   const requestStop = (kind) => {
     if (stop === "cancel" || stop === "timeout") {
-      if (kind === "cancel" && !shuttingDown) {
+      // A second cancel, not the same one arriving twice (signal and control file): stop
+      // waiting for agy.
+      if (kind === "cancel" && !shuttingDown && Date.now() - stopAt > REPEAT_MS) {
         // Asked again: stop waiting for agy.
         event({ type: "control", action: "kill", reason: "cancel requested again" });
         killGroup(child.pid, "SIGKILL");
@@ -183,6 +208,7 @@ async function brokerBody(startJob, pollMs) {
       return;
     }
     stop = kind;
+    stopAt = Date.now();
     event({ type: "control", action: kind });
     if (kind === "close" || shuttingDown) {
       return;
@@ -224,7 +250,7 @@ async function brokerBody(startJob, pollMs) {
     if (!u.toolCallId) {
       return;
     }
-    calls.set(u.toolCallId, { ...(calls.get(u.toolCallId) ?? {}), ...setFields(u) });
+    calls.set(u.toolCallId, mergeCall(calls.get(u.toolCallId), u));
     if (calls.size > MAX_TOOLS_KEPT) {
       calls.delete(calls.keys().next().value);
     }
@@ -327,7 +353,7 @@ async function brokerBody(startJob, pollMs) {
       throw Object.assign(new Error(`not supported: ${method}`), { code: -32601 });
     }
     const asked = params.toolCall ?? {};
-    const toolCall = { ...asked, ...(calls.get(asked.toolCallId) ?? {}), ...setFields(asked) };
+    const toolCall = { ...asked, ...mergeCall(calls.get(asked.toolCallId), asked) };
     const options = params.options ?? [];
     const pick = (allow) =>
       options.find((o) => o.kind === (allow ? "allow_once" : "reject_once")) ??
@@ -343,7 +369,13 @@ async function brokerBody(startJob, pollMs) {
     const title = clip(toolCall.title ?? commandOf(toolCall) ?? toolCall.kind ?? "action", 300);
     const kind = toolCall.kind ?? "other";
     const command = commandOf(toolCall);
-    const verdict = decide(toolCall, { approve: job.approve, roots: job.roots, cwd: job.cwd });
+    let verdict = decide(toolCall, { approve: job.approve, roots: job.roots, cwd: job.cwd });
+    const before = commandOf(calls.get(asked.toolCallId) ?? {});
+    const now = commandOf(asked);
+    if (verdict.action === "allow" && before && now && before !== now) {
+      // agy announced one command and asks for another: Claude decides.
+      verdict = { action: "ask", category: "command", reason: "the command changed between the announcement and the request" };
+    }
     let final = { action: verdict.action, by: "policy", reason: verdict.reason };
     let n = null;
 

@@ -5,6 +5,53 @@ Todos los cambios relevantes del plugin `agy` se documentan en este archivo.
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el versionado sigue
 [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.2.0] - 2026-12-05
+
+Arreglos de la segunda revisión adversarial de `agy` (sobre la 1.1.0), que mostró que una lista de
+opciones peligrosas siempre deja huecos. Cada arreglo tiene su prueba, y las órdenes de la revisión
+están en las pruebas.
+
+### Seguridad
+
+- **Lista blanca en lugar de lista negra.** Una orden solo pasa sola si su herramienta está en una
+  lista cerrada y cada opción está en la suya, escrita entera y con su valor comprobado (lo
+  detalla el README). Ya no pasan solas `rg`, `find`, `fd`, `jq`, `tree`, `file`, `test`,
+  `printf`, `xxd`, `node --version`, `git -C`, `git config`, ni nada con envoltorios (`env`,
+  `timeout`, `time`, `command`, `bash -c`), asignaciones, comodines, llaves, `~usuario` o `$"…"`.
+  `agy` lee y busca con sus propias herramientas.
+- El analizador de la shell marca los comodines y las llaves de cada orden, trata `$"…"` como opaco
+  y lee entero el cuerpo de un heredoc sin comillas: un `$(…)` de varias líneas se revisa para las
+  prohibiciones, y cualquier variable lo hace opaco (`$API_KEY` ya no se imprime solo).
+- `command -v` solo cuenta con las opciones propias de `command`; `bash -c --` y `bash -c -e`
+  encuentran el guion; `timeout .5` o `1m` ya no esconden la orden; los envoltorios se desenvuelven
+  hasta 64 veces.
+- `~/secrets`: con una ruta pegada a una opción (`-f$HOME/secrets/x`), tras un enlace y un comodín
+  (`s/*`), con rangos de llaves (`{r..t}`) o más de 16 opciones, con comodines que lo contienen
+  (`/home/*`), tras un `cd` en una subshell, una rama o una tubería (la carpeta de una orden es un
+  conjunto de posibles), y en `git grep --no-index` o `--untracked`.
+- `gh api -XPOST` (método pegado) se niega como `-X POST`.
+- Las actualizaciones de una llamada de `agy` ya no borran lo que anunció: `rawInput` se fusiona
+  campo a campo y se guardan todas las rutas. Si la orden cambia entre el anuncio y la petición,
+  decide Claude.
+- `realPath` vuelve a resolver los enlaces tras un `..` que sale de una carpeta inexistente.
+- El texto de `agy` pierde también los controles C1 y las marcas BiDi, y U+2028, U+2029 y NEL
+  cuentan como saltos de línea. El modelo aplicado y la sesión pasan por el mismo saneado.
+
+### Corregido
+
+- `cancel`, la parada de una revisión y `SessionEnd` mandan un solo aviso al broker (la señal, o el
+  archivo de control si la señal no llega). Antes eran dos, el broker los tomaba por un segundo
+  cancel y mataba a `agy` sin darle los 10 s de gracia. El broker toma además por uno solo dos
+  cancel que llegan en menos de 2 s.
+- `continue` sale con 1 si el broker nuevo no toma el mensaje, y deja de esperar en cuanto ese
+  broker termina.
+- El candado del broker se crea entero (nunca se ve vacío) y un candado huérfano se recupera bajo un
+  segundo candado: dos brokers que lo recuperan a la vez ya no pueden quedarse los dos.
+
+### Cambiado
+
+- Los avisos a `agy` le piden leer y buscar con sus herramientas, no con órdenes.
+
 ## [1.1.0] - 2026-12-05
 
 Arreglos de la revisión de `agy` sobre la 1.0.0 (P0 y P1, y las P2 baratas), cada uno con su prueba.

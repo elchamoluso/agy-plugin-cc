@@ -34,11 +34,21 @@ test("wrappers and bash -c are unwrapped", () => {
 
 test("read-only commands", () => {
   for (const line of [
-    "ls -la", "git status", "git diff HEAD~1 -- src", "git log --oneline -5", "rg -n foo src | head -20",
-    "cat README.md 2>/dev/null", "find . -name '*.mjs'", "sed -n 1,20p a.js", "git branch -a", "node --version",
-    "wc -l *.md && pwd", "git -C /tmp/x status", "jq .name package.json", "git remote -v", "git config --get user.name"
+    "ls -la", "git status", "git diff HEAD~1 -- src", "git log --oneline -5", "cat README.md | head -20",
+    "cat README.md 2>/dev/null", "sed -n 1,20p a.js", "git branch -a", "wc -l README.md && pwd", "git remote -v",
+    "git show --stat HEAD", "grep -n foo a.js", "git log --format=%h%x09%s -3", "date +%F", "uniq in"
   ]) {
     assert.equal(kind(line), "read-only", line);
+  }
+});
+
+test("only the allowlist is read-only: the rest goes to Claude", () => {
+  for (const line of [
+    "rg -n foo src", "find . -name '*.mjs'", "node --version", "wc -l *.md", "git -C /tmp/x status", "jq .name package.json",
+    "git config --get user.name", "ls ~root", "cat {a,b}", "git log --format=%G?", "ls --sort=size", "grep -rn foo src",
+    "sed -n 's/a/b/p' f", "sed -n 1,5p -- -e"
+  ]) {
+    assert.equal(kind(line), "command", line);
   }
 });
 
@@ -62,7 +72,7 @@ test("forbidden commands", () => {
   ]) {
     assert.equal(kind(line), "forbidden", line);
   }
-  assert.equal(kind("grep -r login src"), "read-only");
+  assert.equal(kind("grep -r login src"), "command");
   assert.equal(kind("echo deploy"), "read-only");
   assert.equal(kind("cat secrets.md"), "read-only");
 });
@@ -135,7 +145,10 @@ test("P0: read-only tools with options that write or run programs", () => {
     assert.equal(ro(line), "command", line);
   }
   for (const line of ["sed -n '/x/p' f", "sed -E 's/(a)/\\1/g' f", "sed -n -e '1,5p' -e '$p' f", "sed '/^#/d;s/a/b/2' f",
-    "git remote show -n origin", "uniq in", "xxd -c 16 f", "tree -L 2", "git config get user.name", "date +%F"]) {
+    "git remote show -n origin", "xxd -c 16 f", "tree -L 2", "git config get user.name"]) {
+    assert.equal(ro(line), "command", line);
+  }
+  for (const line of ["sed -n '1,5p' f", "sed -n '$p' f", "uniq in", "date +%F"]) {
     assert.equal(ro(line), "read-only", line);
   }
 });
@@ -149,8 +162,11 @@ test("P0: a read-only name is not enough: paths, assignments, runners, shells an
   ]) {
     assert.equal(ro(line), "command", line);
   }
-  for (const line of ["/usr/bin/ls -la", "LC_ALL=C ls", "GIT_PAGER=cat git log", "node --version", "timeout 5 git status",
-    "env -i ls", "bash -lc 'git status'", "command -v rm", "if test -f x; then cat x; fi", "{ ls; }", "echo $HOME"]) {
+  for (const line of ["LC_ALL=C ls", "GIT_PAGER=cat git log", "node --version", "timeout 5 git status", "env -i ls",
+    "bash -lc 'git status'", "command -v rm", "if test -f x; then cat x; fi", "{ ls; }"]) {
+    assert.equal(ro(line), "command", line);
+  }
+  for (const line of ["/usr/bin/ls -la", "echo $HOME"]) {
     assert.equal(ro(line), "read-only", line);
   }
   // Unwrapped all the same for the forbidden rules.
@@ -231,5 +247,64 @@ test("P2: forbidden commands hidden deeper, behind gh -R, gh api and other gws s
 
 test("an assignment on its own changes what the next commands run", () => {
   assert.equal(ro("PATH=./bin; ls"), "command");
-  assert.equal(ro("LC_ALL=C; ls"), "read-only");
+  assert.equal(ro("LC_ALL=C; ls"), "command");
+});
+
+// --- Phase 4b, second review: the allowlist (the lines the review used against the old rules) ---
+
+test("the second review's bypasses: none is read-only, and secrets and push stay forbidden", () => {
+  const fake = tmpDir();
+  fs.mkdirSync(path.join(fake, "secrets"));
+  fs.writeFileSync(path.join(fake, "secrets", "token"), "x");
+  const repo = path.join(fake, "repo");
+  fs.mkdirSync(repo);
+  fs.symlinkSync(path.join(fake, "secrets"), path.join(repo, "s"));
+  const at = (line) => classifyCommand(line, { home: fake, cwd: repo }).kind;
+  const lines = [
+    "command rm -vf archivo.txt", "command bash -v -c 'rm -rf /'", "find . $\"-exec\" sh -c \"id\" \;", "rg $\"--pre=sh\" pat",
+    "git diff $\"--output=/tmp/pwn\"", "sed '1e id' /etc/hostname -- --sandbox", "sed '/[a/p#]/e id' /etc/hostname",
+    "printf -v PATH '%s' ./evil; ls", "printf -v 'a[$(git push)]' 1", "test -v 'a[$(rm -rf /)]'", `rg password ${path.dirname(fake)}/*`,
+    "/usr/bin/time -ao/tmp/pwn ls", `env -iC${fake} cat secrets/token`, "sort --ou=/tmp/pwn in", "sort --comp=sh -S 1k in",
+    "git grep --open-files='sh -c id' pat", "ag --pag=sh x", "date -us '2020-01-01'", "hostname -F/tmp/f",
+    "git --git-dir=fake --work-tree=. status", "git --bare -C fake log", "cat <<EOF\n$API_KEY\nEOF", "git log -1 --format=%GS",
+    "git log --ext-diff -p", "git diff --no-index a b", "git status --untracked-files=all -- ~root", "ls -R", "grep -d recurse x .",
+    "cat ~+/x", "LESSOPEN='|sh' less f", "head -f x"
+  ];
+  for (const line of lines) {
+    assert.notEqual(at(line), "read-only", line);
+  }
+  for (const line of [
+    "command git push -v", "cat ~/$\"secrets\"/token", "git $\"push\"", "sed 's/[a/b/#]*/id/e' /etc/hostname",
+    "file -f$HOME/secrets/token", `file -f${fake}/secrets/token`, "cat s/*", "cd ~ && rg -t txt password", "git grep --no-index password ~",
+    "cat ~/{r..t}ecrets/token", "cat ~/{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,secrets}/token", "cat <<EOF\n$(\ngit push\n)\nEOF",
+    "bash -c -- 'git push'", "bash -c -e 'git push'", "timeout .5 git push", "timeout 1m git push", "gh api -XPOST repos/x/issues",
+    "gh api -Xpatch repos/x", "env env env env env env env env env git push", "(cd ~ && true); cat secrets/token",
+    "false || cd ~; cat secrets/token", "cd ~ | true; cat secrets/x"
+  ]) {
+    assert.equal(at(line), "forbidden", line);
+  }
+  assert.equal(at("gh api -XGET repos/x"), "command");
+  assert.equal(at("cat ~/{a,b}/token"), "command"); // braces: never read-only, but not ~/secrets
+});
+
+test("the allowlist checks every option: listed, spelled in full, with a valid value", () => {
+  for (const line of ["head -n 5 a", "head -5 a", "tail -n +3 a", "git log -n 3", "git log -3", "git diff -U5", "git diff --unified=5",
+    "git blame -L 1,5 a.js", "ls -la -- -weird", "git tag -l 'v*'", "git stash list", "git --no-pager log -1", "git rev-parse --show-toplevel",
+    "cut -d: -f1 /etc/passwd", "tr a-z A-Z", "diff -u a b", "sort -k2 -t, f", "git grep -n foo", "basename -s .js a/b.js"]) {
+    assert.equal(ro(line), "read-only", line);
+  }
+  for (const line of ["head -n x a", "git log -n", "git log --max-count", "git diff --unified", "git log --oneline=x", "ls --al",
+    "tail -f a", "sort -o out f", "sort --output=out f", "diff a b c", "uniq a b", "git tag v1", "git tag -l -d v1", "git stash drop",
+    "git branch new", "git remote add x y", "git --paginate log", "git -p log", "git grep --no-index x", "git grep -O x", "pwd x",
+    "true x", "whoami x", "uname x", "date 0101", "sha256sum -c sums", "md5sum --check sums"]) {
+    assert.equal(ro(line), "command", line);
+  }
+});
+
+test("P1: realPath resolves links again after .. leaves a folder that does not exist", async () => {
+  const { realPath } = await import("../scripts/lib/policy.mjs");
+  const dir = tmpDir();
+  const target = tmpDir();
+  fs.symlinkSync(target, path.join(dir, "link"));
+  assert.equal(realPath(path.join(dir, "missing", "..", "link", "x")), path.join(fs.realpathSync(target), "x"));
 });

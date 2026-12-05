@@ -45,8 +45,10 @@ agy-companion exec --cwd <project> --root <folder> [--root <folder>] --brief-fil
   [--approve commands|all|read-only] [--model <name>] [--effort low|medium|high|xhigh]
 ```
 
-- `--approve commands` (default): reads, read-only commands (`git status`, `ls`, `rg`…) and edits
-  inside the roots pass on their own; every other command comes to you. `all`: every edit and
+- `--approve commands` (default): reads, searches and edits inside the roots pass on their own,
+  and so does a short allowlist of plain read-only commands (`git status`, `git diff`, `ls`, `cat`,
+  `grep`…, with listed options only); every other command comes to you, even harmless-looking ones
+  (`rg`, `find`, `node --version`): approve them if the brief implies them. `all`: every edit and
   command comes to you. `read-only`: nothing is written (reviews).
 - Always denied: push, publish, deploy, logins, sending messages, `~/secrets`.
 - Without `--model`, agy's own default. It prints the job id.

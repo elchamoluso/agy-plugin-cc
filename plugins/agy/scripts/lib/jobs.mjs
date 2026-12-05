@@ -293,22 +293,60 @@ export function takeControl(dir) {
 }
 
 // One broker per job: two `continue --job` at once must not start two. Returns false when
-// another live broker holds the job.
+// another live broker holds the job. The lock is created whole (written aside, then linked:
+// never seen empty), and a lock left by a dead broker is taken over under a second lock
+// (mkdir is atomic), so two brokers recovering it at once cannot both remove it.
+const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
 export function lockBroker(dir) {
   const file = path.join(dir, "broker.lock");
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  const guard = path.join(dir, "broker.lock.d");
+  const create = () => {
+    const temp = `${file}.${process.pid}`;
+    fs.writeFileSync(temp, `${process.pid}\n`);
     try {
-      fs.writeFileSync(file, `${process.pid}\n`, { flag: "wx" });
-      return Number.parseInt(readText(file), 10) === process.pid;
+      fs.linkSync(temp, file);
+      return true;
     } catch (error) {
       if (error.code !== "EEXIST") {
         throw error;
       }
-      const other = Number.parseInt(readText(file), 10);
-      if (other === process.pid || processAlive(other, dir)) {
-        return false;
+      return false;
+    } finally {
+      fs.rmSync(temp, { force: true });
+    }
+  };
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (create()) {
+      return true;
+    }
+    const other = Number.parseInt(readText(file), 10);
+    if (other === process.pid || processAlive(other, dir)) {
+      return false;
+    }
+    try {
+      fs.mkdirSync(guard);
+    } catch (error) {
+      if (error.code !== "EEXIST") {
+        throw error;
       }
-      fs.rmSync(file, { force: true }); // left by a broker that died
+      try {
+        if (Date.now() - fs.statSync(guard).mtimeMs > 5000) {
+          fs.rmdirSync(guard); // left by a process that died while holding it
+        }
+      } catch {
+        // gone already
+      }
+      sleepSync(50);
+      continue;
+    }
+    try {
+      const now = Number.parseInt(readText(file), 10);
+      if (now === other || Number.isNaN(now)) {
+        fs.rmSync(file, { force: true }); // still the dead broker's
+      }
+    } finally {
+      fs.rmSync(guard, { recursive: true, force: true });
     }
   }
   return false;

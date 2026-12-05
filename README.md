@@ -155,7 +155,7 @@ El broker responde a cada petición `session/request_permission` según el modo 
 | Leer (`read`, `search`, `think`) | aprobar | aprobar | aprobar |
 | Editar / borrar / mover dentro de `--root` | aprobar | preguntar | negar |
 | Editar / borrar / mover fuera de `--root` | negar | negar | negar |
-| Órdenes de solo lectura (`git status`/`diff`/`log`, `ls`, `cat`, `rg`, `find` sin `-exec`/`-delete`, `sed` sin `-i`…) | aprobar | preguntar | aprobar |
+| Órdenes de la lista de solo lectura (`git status`/`diff`/`log`/`show`, `ls`, `cat`, `grep`, `head`…) | aprobar | preguntar | aprobar |
 | Otras órdenes y herramientas (incluidas llamadas MCP) | preguntar | preguntar | negar |
 | Prohibido siempre | negar | negar | negar |
 
@@ -167,12 +167,22 @@ despliegues (`wrangler`, `vercel`, `firebase`, `netlify`, `fly`, `gcloud`, `cf`,
 `..`, comodines, llaves, enlaces simbólicos o búsquedas recursivas que lo contienen) y
 `switch_mode`. Se buscan también dentro de `bash -c`, `eval`, `$(…)`, `npx`, `sudo` y `xargs`.
 
-Una orden solo es «de solo lectura» si se ve entera: cada parte es una herramienta conocida, con
-opciones que no escriben ni lanzan otros programas (`sed` solo con guiones que imprimen, `git` sin
-`-c` ni `--output`, `fd` sin `-x`, `rg` sin `--pre`…), llamada por su nombre o desde las carpetas
-del sistema, sin variables, sin asignaciones que cambien su conducta (`PATH=`, `LD_PRELOAD=`…) y sin
-`$(…)`, backticks, `eval`, `npx`, comillas `$'…'` ni redirecciones de escritura. Lo demás va a
-Claude. Una petición `execute` que no trae la orden no se juzga por su título: va a Claude.
+Una orden solo es «de solo lectura» si está en una lista blanca cerrada, con sus opciones una a
+una (escritas enteras: las abreviaturas de GNU, como `--ou=`, no valen) y con valores comprobados:
+`ls`, `cat`, `head`, `tail` (sin `-f`), `wc`, `tac`, `rev`, `pwd`, `echo`, `true`, `basename`,
+`dirname`, `realpath`, `readlink`, `uname`, `whoami`, `id`, `date` (solo `+FORMATO`), `which`,
+`sed -n 'N[,M]p'`, `grep` (sin `-r` ni `-f`), `sort` (sin `-o`, `-T` ni opciones largas), `uniq`
+(sin archivo de salida), `cut`, `tr`, `diff` y `cmp` (dos archivos), `sha*sum`/`md5sum` (sin `-c`),
+y `git` con `--no-pager` y `status`, `diff`, `log`, `show`, `blame`, `ls-files`, `rev-parse`,
+`grep` (sin `--no-index` ni `-O`), `branch` (listar), `describe`, `merge-base`, `rev-list`,
+`remote [-v]`, `tag [-l patrón]` y `stash list` (los formatos sin `%G`, que llama a gpg). Además,
+la orden se ve entera y se ejecuta tal cual: llamada por su nombre o desde las carpetas del sistema,
+sin envoltorios (`env`, `timeout`, `command`, `bash -c`…), sin asignaciones, sin variables (salvo
+`$HOME`), sin comodines, llaves ni `~usuario`, sin `$(…)`, backticks, `eval` ni comillas `$'…'` o
+`$"…"`, y sin redirecciones de escritura. Todo lo demás, también `rg`, `find`, `jq` o
+`node --version`, va a Claude: `agy` lee y busca con sus propias herramientas, que no son órdenes.
+Una petición `execute` que no trae la orden no se juzga por su título: va a Claude, y también una
+orden que cambia entre el anuncio de `agy` y su petición de permiso.
 
 El broker elige siempre `allow_once`, nunca `allow_always`, para no grabar reglas permanentes en la
 configuración de `agy`. Cuando una acción se niega, `agy` cierra su turno actual y el broker le
@@ -185,8 +195,8 @@ encargo.
 por defecto: 900 s). El companion recoge el diff git actual (el working tree si hay cambios sin
 commitear, o la rama actual frente a la rama por defecto; `--base <ref>` fuerza la comparación) y
 lo trunca a 100 KiB con aviso si excede el presupuesto. `agy` recibe el diff y puede explorar el
-repositorio con órdenes de solo lectura; cualquier edición o comando de escritura se niega
-automáticamente sin molestar a Claude.
+repositorio con sus herramientas de lectura y búsqueda y con las órdenes de la lista de solo
+lectura; cualquier otra orden o edición se niega automáticamente sin molestar a Claude.
 
 ### Seguridad
 

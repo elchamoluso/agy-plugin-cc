@@ -104,7 +104,7 @@ async function runPrompt(sessionId) {
       if (step.permission) {
         const answer = await request("session/request_permission", {
           sessionId,
-          toolCall: step.bareRequest ? { toolCallId: t.id } : { toolCallId: t.id, title: t.title, kind: t.kind, rawInput: t.rawInput, locations: t.locations },
+          toolCall: step.bareRequest ? { toolCallId: t.id } : { toolCallId: t.id, title: t.title, kind: t.kind, rawInput: t.askedInput ?? t.rawInput, locations: t.locations },
           options: [
             { optionId: "allow", name: "Allow", kind: "allow_once" },
             { optionId: "allow_always", name: "Always", kind: "allow_always" },

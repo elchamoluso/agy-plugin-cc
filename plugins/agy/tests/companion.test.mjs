@@ -252,3 +252,28 @@ test("P2: usage --check and --effort are checked before anything starts", async 
   assert.equal((await companion(["exec", "--cwd", root, "--effort", "max", "x"], env)).code, 2);
   assert.equal(fs.existsSync(path.join(env.AGY_PLUGIN_DATA, "jobs")), false);
 });
+
+test("P2: continue fails when no broker takes the message, and agy's text loses line and direction tricks", async () => {
+  const root = tmpDir("agy-root-");
+  const env = environment([[{ say: "one" }]]);
+  const { id } = JSON.parse((await companion(["exec", "--cwd", root, "--idle", "5", "--json", "First."], env)).stdout);
+  await companion(["wait", id, "--timeout", "20"], env);
+  await companion(["close", id], env);
+  // A live process that looks like this job's broker holds the lock: the new broker steps back.
+  const dir = jobIn(env, id).dir;
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", dir], { stdio: "ignore" });
+  fs.writeFileSync(path.join(dir, "broker.lock"), `${holder.pid}\n`);
+  try {
+    const started = Date.now();
+    const resumed = await companion(["continue", "--job", id, "Second."], env);
+    assert.equal(resumed.code, 1, resumed.stdout + resumed.stderr);
+    assert.match(resumed.stdout, /still queued/);
+    assert.ok(Date.now() - started < 15_000, "it does not wait the full 30 s for a broker that already ended");
+  } finally {
+    holder.kill();
+  }
+
+  const { oneLine } = await import("../scripts/lib/job-commands.mjs");
+  assert.equal(oneLine("a\u2028b\u2029c\u0085d\re"), "a ⏎ b ⏎ c ⏎ d ⏎ e");
+  assert.equal(oneLine("x\u202eevil\u2066y\u200fz\u009b31m"), "xevilyz31m");
+});

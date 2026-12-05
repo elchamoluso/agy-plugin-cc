@@ -92,6 +92,7 @@ export function parseShell(line) {
   let argv = [];
   let redirects = [];
   let expands = false;
+  let globs = false; // an unquoted glob, brace or ~user: bash turns the word into other words
   let word = null; // null = no word in progress
   let quoted = false; // the word had quotes or escapes (an unquoted heredoc delimiter expands its body)
   let opaque = false;
@@ -126,11 +127,12 @@ export function parseShell(line) {
       pendingRedirect = null;
     }
     if (argv.length || redirects.length) {
-      commands.push({ argv, redirects, expands });
+      commands.push({ argv, redirects, expands, globs });
     }
     argv = [];
     redirects = [];
     expands = false;
+    globs = false;
   };
   // $( … ), $(( … )), ` … `, <( … ) or >( … ) starting at i: kept whole in the word, its
   // text recorded. Returns the index of its last character.
@@ -141,6 +143,23 @@ export function parseShell(line) {
     const end = backtick ? closeBacktick(text, start) : closeParen(text, start);
     substitutions.push(text.slice(start, end));
     return Math.min(end, text.length - 1);
+  };
+  // The body of a heredoc with an unquoted delimiter: bash expands its variables, $(…) and
+  // backticks (which may span lines).
+  const heredocBody = (body) => {
+    for (let j = 0; j < body.length; j += 1) {
+      if (body[j] === "\\") {
+        j += 1;
+      } else if (body[j] === "`" || (body[j] === "$" && body[j + 1] === "(")) {
+        const start = body[j] === "`" ? j + 1 : j + 2;
+        const end = body[j] === "`" ? closeBacktick(body, start) : closeParen(body, start);
+        substitutions.push(body.slice(start, end));
+        opaque = true;
+        j = end;
+      } else if (body[j] === "$" && hiddenExpansion(body, j)) {
+        opaque = true;
+      }
+    }
   };
   const startsSubstitution = (i) =>
     text[i] === "`" || (text[i] === "$" && text[i + 1] === "(") || ((text[i] === "<" || text[i] === ">") && text[i + 1] === "(");
@@ -186,6 +205,12 @@ export function parseShell(line) {
       i = j;
       continue;
     }
+    if (ch === "$" && text[i + 1] === "\"") {
+      // $"…": bash may translate it, so what runs is not what is written. The quotes are read
+      // next, as plain ones, so the forbidden rules still see their text.
+      opaque = true;
+      continue;
+    }
     if (ch === "\"") {
       quoted = true;
       let j = i + 1;
@@ -226,6 +251,10 @@ export function parseShell(line) {
     if (ch === "$" && hiddenExpansion(text, i)) {
       expands = true;
     }
+    // ~ only expands at the start of a word or after = or : (~user, ~+, ~-); HEAD~1 is plain text.
+    if ("*?[{}".includes(ch) || (ch === "~" && (word === null || /[=:]$/.test(word)) && !/^($|[/\s;|&()<>])/.test(text.slice(i + 1, i + 2)))) {
+      globs = true;
+    }
     if (ch === " " || ch === "\t") {
       endWord();
       continue;
@@ -236,25 +265,26 @@ export function parseShell(line) {
       // $(…) and backticks inside them.
       while (heredocs.length) {
         const { delimiter, stripTabs, quoted: literal } = heredocs.shift();
+        const rows = [];
         let next = text.indexOf("\n", i + 1);
         while (true) {
           const lineEnd = next === -1 ? text.length : next;
-          let body = text.slice(i + 1, lineEnd);
+          let row = text.slice(i + 1, lineEnd);
           if (stripTabs) {
-            body = body.replace(/^\t+/, "");
+            row = row.replace(/^\t+/, "");
           }
           i = lineEnd;
-          if (body === delimiter) {
+          if (row === delimiter) {
             break;
           }
-          if (!literal && /`|\$\(/.test(body)) {
-            opaque = true;
-            substitutions.push(body);
-          }
+          rows.push(row);
           if (next === -1) {
             break;
           }
           next = text.indexOf("\n", i + 1);
+        }
+        if (!literal) {
+          heredocBody(rows.join("\n"));
         }
       }
       continue;
@@ -374,11 +404,11 @@ export function simpleCommands(line, depth = 0) {
     nested(text);
   }
 
-  for (const { argv: words, redirects, expands } of parsed.commands) {
+  for (const { argv: words, redirects, expands, globs } of parsed.commands) {
     let argv = [...words];
     let trusted = true;
     let handled = false;
-    for (let round = 0; round < 8 && argv.length && !handled; round += 1) {
+    for (let round = 0; round < 64 && argv.length && !handled; round += 1) {
       const before = argv.length;
       while (argv.length && RESERVED.has(argv[0])) {
         argv.shift();
@@ -395,9 +425,20 @@ export function simpleCommands(line, depth = 0) {
         trusted = false;
       }
 
-      if (name === "command" && argv.slice(1).some((a) => /^-[a-zA-Z]*[vV]/.test(a))) {
-        argv = ["which", ...argv.slice(1).filter((a) => !a.startsWith("-"))]; // only looks the name up
-        break;
+      if (name === "command") {
+        // `command -v x` only looks the name up; only command's own leading options count.
+        let k = 1;
+        let lookup = false;
+        let known = true;
+        while (k < argv.length && argv[k].startsWith("-") && argv[k] !== "--") {
+          known = known && /^-[pvV]+$/.test(argv[k]);
+          lookup = lookup || /[vV]/.test(argv[k]);
+          k += 1;
+        }
+        if (lookup && known) {
+          argv = ["which", ...argv.slice(argv[k] === "--" ? k + 1 : k)];
+          break;
+        }
       }
       if (Object.hasOwn(WRAPPERS, name)) {
         trusted = trusted && TRUSTED_WRAPPERS.has(name);
@@ -437,8 +478,8 @@ export function simpleCommands(line, depth = 0) {
           break;
         }
         argv = argv.slice(k);
-        if (name === "timeout" && argv.length && /^\d/.test(argv[0])) {
-          argv.shift();
+        if (name === "timeout" && argv.length) {
+          argv.shift(); // the duration (5, .5, 1m, inf…)
         }
         continue;
       }
@@ -460,23 +501,25 @@ export function simpleCommands(line, depth = 0) {
       if (SHELLS.has(name)) {
         // Only options before the first other word count: in `bash script.sh -c ls` the
         // script runs and "-c ls" are its arguments.
+        // -c is a flag: options go on after it, and the script is the first other word.
         let k = 1;
-        let command = -1;
+        let hasC = false;
         let plain = true;
         while (k < argv.length) {
           const a = argv[k];
+          if (a === "--" || a === "-") {
+            k += 1;
+            break;
+          }
           if (/^[-+][oO]$/.test(a)) {
             plain = plain && a === "-o" && ["pipefail", "errexit", "nounset", "xtrace", "noglob"].includes(argv[k + 1]);
             k += 2;
             continue;
           }
-          if (/^-[A-Za-z]+$/.test(a)) {
+          if (/^[-+][A-Za-z]+$/.test(a)) {
             plain = plain && /^-[celuxvfn]+$/.test(a);
+            hasC = hasC || (a.startsWith("-") && a.includes("c"));
             k += 1;
-            if (a.includes("c")) {
-              command = k;
-              break;
-            }
             continue;
           }
           if (a.startsWith("--")) {
@@ -486,6 +529,7 @@ export function simpleCommands(line, depth = 0) {
           }
           break;
         }
+        const command = hasC ? k : -1;
         if (command !== -1 && argv[command] !== undefined) {
           if (depth >= 3) {
             opaque = true;
@@ -495,7 +539,7 @@ export function simpleCommands(line, depth = 0) {
           opaque = opaque || inner.opaque;
           out.push(...inner.commands.map((c) => ({ ...c, trusted: c.trusted && trusted && plain })));
           if (redirects.length) {
-            out.push({ argv: [":"], redirects, words: [], trusted, expands });
+            out.push({ argv: [":"], redirects, words: [], trusted, expands, globs, direct: false });
           }
           handled = true;
           argv = [];
@@ -521,8 +565,11 @@ export function simpleCommands(line, depth = 0) {
       // Only assignments (or reserved words): `PATH=./bin; ls` changes what later commands run.
       argv = [":"];
     }
+    // Run as written: nothing stripped around it, called by name or from the system folders.
+    const direct = depth === 0 && argv.length === words.length && argv.every((a, i) => a === words[i]) &&
+      (!argv[0].includes("/") || SYSTEM_BIN.test(argv[0]));
     argv[0] = path.basename(argv[0]);
-    out.push({ argv, redirects, words, trusted, expands });
+    out.push({ argv, redirects, words, trusted, expands, globs, direct });
   }
   return { commands: out, opaque };
 }
@@ -542,7 +589,10 @@ export function realPath(p, { cwd = process.cwd() } = {}) {
   while (queue.length) {
     const part = queue.shift();
     if (part === "..") {
+      // Back in a folder that may exist (the missing one may be created first: mkdir m &&
+      // cat m/../link/x), so links after it are resolved again.
       current = path.dirname(current);
+      missing = false;
       continue;
     }
     const next = current === "/" ? `/${part}` : `${current}/${part}`;
@@ -639,14 +689,23 @@ function globMatches(pattern, name) {
   }
 }
 
-// a{b,c}d → abd acd (one level at a time, at most 64 results).
+// a{b,c}d → abd acd (one level at a time, at most 64 results). A range ({a..z}) or a list
+// too long to spell out becomes a glob (*), so it still matches what it could make.
 function braceExpand(word, depth = 0) {
+  const range = /\{[^{}]*\.\.[^{}]*\}/.exec(word);
+  if (range && depth <= 8) {
+    return braceExpand(`${word.slice(0, range.index)}*${word.slice(range.index + range[0].length)}`, depth + 1);
+  }
   const m = /\{([^{}]*,[^{}]*)\}/.exec(word);
-  if (!m || depth > 4) {
+  if (!m || depth > 8) {
     return [word];
   }
+  const alts = m[1].split(",");
+  if (alts.length > 16) {
+    return braceExpand(`${word.slice(0, m.index)}*${word.slice(m.index + m[0].length)}`, depth + 1);
+  }
   const out = [];
-  for (const alt of m[1].split(",").slice(0, 16)) {
+  for (const alt of alts) {
     out.push(...braceExpand(word.slice(0, m.index) + alt + word.slice(m.index + m[0].length), depth + 1));
     if (out.length >= 64) {
       break;
@@ -679,26 +738,33 @@ function secretsFolders(home) {
   return secretsCache.get(home);
 }
 
-// Could the absolute path `abs` (globs allowed) be ~/secrets or something inside it?
+// Could the absolute path `abs` (globs allowed) be ~/secrets or something inside it? With a
+// glob, the folders before it are resolved first (s/* with s a link to ~/secrets).
 function inSecrets(abs, home) {
+  const parts = lexical(abs);
+  const at = parts.findIndex((c) => GLOB.test(c));
+  const got = at === -1 ? parts : [...lexical(realPath(`/${parts.slice(0, at).join("/")}`)), ...parts.slice(at)];
   for (const secrets of secretsFolders(home)) {
     const want = lexical(secrets);
-    const got = lexical(abs);
-    if (got.length >= want.length && want.every((c, i) => globMatches(got[i], c))) {
+    if ([parts, got].some((g) => g.length >= want.length && want.every((c, i) => globMatches(g[i], c)))) {
       return true;
     }
   }
-  if (!GLOB.test(abs)) {
+  if (at === -1) {
     const real = realPath(abs);
     return secretsFolders(home).some((s) => isInside(real, s));
   }
   return false;
 }
 
-// Is the absolute path ~/secrets or a folder that holds it (~, /home, /)?
+// Is the absolute path ~/secrets or a folder that holds it (~, /home, /, /home/*)?
 function holdsSecrets(abs, home) {
   if (GLOB.test(abs)) {
-    return false;
+    const got = lexical(abs);
+    return secretsFolders(home).some((s) => {
+      const want = lexical(s);
+      return got.length <= want.length && got.every((g, i) => globMatches(g, want[i]));
+    });
   }
   return secretsFolders(home).some((s) => isInside(s, path.resolve(abs)) || isInside(s, realPath(abs)));
 }
@@ -710,6 +776,11 @@ function wordInSecrets(word, { home, cwd }) {
   const eq = word.indexOf("=");
   if (eq !== -1) {
     values.push(word.slice(eq + 1));
+  }
+  // A path stuck to a short option: -f/home/u/secrets/x, -f$HOME/secrets/x.
+  const stuck = word.startsWith("-") ? word.search(/[/~$]/) : -1;
+  if (stuck > 0) {
+    values.push(word.slice(stuck));
   }
   for (const value of values.flatMap((v) => braceExpand(v))) {
     const v = expandHome(value, home);
@@ -741,31 +812,8 @@ export function gitInternal(p) {
 
 // --- Classification ---------------------------------------------------------------------
 
-const READ_ONLY = new Set([
-  "ls", "cat", "head", "tail", "wc", "pwd", "echo", "printf", "stat", "file", "tree", "du", "df", "which",
-  "type", "whereis", "realpath", "readlink", "basename", "dirname", "date", "uname", "whoami", "id",
-  "hostname", "diff", "cmp", "comm", "cut", "tr", "nl", "uniq", "column", "fold", "rev", "tac", "sha256sum",
-  "sha1sum", "sha512sum", "md5sum", "cksum", "xxd", "od", "hexdump", "strings", "grep", "egrep", "fgrep",
-  "rg", "ag", "fd", "fdfind", "jq", "test", "[", "true", "false", ":", "sleep", "seq", "expr", "ps",
-  "pgrep", "uptime", "free", "cd", "lsb_release", "sort", "sed", "find", "git"
-]);
-// Tools whose --version or --help only prints (and does not load the project's config).
-const VERSION_OK = new Set([
-  "node", "npm", "pnpm", "yarn", "python", "python3", "pip", "pip3", "uv", "deno", "bun", "go", "cargo",
-  "rustc", "java", "javac", "ruby", "perl", "php", "gh", "agy", "make", "cmake", "gcc", "g++", "clang",
-  "docker", "podman", "wrangler", "vercel", "firebase", "gcloud", "gws", "clasp", "tsc", "curl", "wget",
-  "ffmpeg", "ffprobe", "pandoc", "sqlite3", "psql", "kubectl", "terraform", "aws", "az"
-]);
-const GIT_READ = new Set([
-  "status", "diff", "log", "show", "rev-parse", "ls-files", "ls-tree", "blame", "describe", "grep",
-  "shortlog", "cat-file", "merge-base", "whatchanged", "name-rev", "count-objects", "check-ignore",
-  "version", "help", "rev-list", "for-each-ref", "show-ref", "annotate", "range-diff"
-]);
-const GIT_GLOBAL_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]);
-const GIT_GLOBAL_SAFE = new Set([
-  "--no-pager", "-P", "--no-optional-locks", "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
-  "--icase-pathspecs", "--no-replace-objects", "--bare", "--no-advice", "-C", "--git-dir", "--work-tree", "--namespace"
-]);
+// git's own options that take a value (skipped to find the subcommand).
+const GIT_GLOBAL_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path", "--super-prefix"]);
 const DEPLOYERS = new Set(["wrangler", "vercel", "firebase", "netlify", "fly", "flyctl", "gcloud", "cf", "railway", "heroku", "clasp"]);
 const MAILERS = new Set(["sendmail", "mail", "mailx", "mutt", "msmtp", "swaks"]);
 const LOGIN_CLIS = new Set([
@@ -788,65 +836,20 @@ const GH_WRITES = {
 };
 const SAFE_SINKS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd/1", "/dev/fd/2"]);
 
+// The subcommand of a git line, past git's own options: { name, args }.
 function gitSubcommand(argv) {
-  let trusted = true;
   for (let i = 1; i < argv.length; i += 1) {
     const a = argv[i];
     if (GIT_GLOBAL_VALUE.has(a)) {
-      trusted = trusted && GIT_GLOBAL_SAFE.has(a); // -c and --config-env set any config
       i += 1;
       continue;
     }
     if (a.startsWith("-")) {
-      trusted = trusted && (GIT_GLOBAL_SAFE.has(a) || /^--(git-dir|work-tree|namespace)=/.test(a));
       continue;
     }
-    return { name: a, args: argv.slice(i + 1), trusted };
+    return { name: a, args: argv.slice(i + 1) };
   }
-  return { name: null, args: [], trusted };
-}
-
-function gitIsReadOnly(argv) {
-  const { name, args, trusted } = gitSubcommand(argv);
-  if (!trusted) {
-    return false;
-  }
-  if (name === null) {
-    return argv.slice(1).every((a) => ["--version", "--help", "-h"].includes(a));
-  }
-  // Options that write a file or run a program, wherever they appear.
-  if (args.some((a) => a === "--output" || a.startsWith("--output=") || a === "--ext-diff" || a.startsWith("--open-files-in-pager"))) {
-    return false;
-  }
-  if (name === "grep" && args.some((a) => /^-[a-zA-Z]*O/.test(a))) {
-    return false;
-  }
-  if (GIT_READ.has(name)) {
-    return name !== "help" || !args.some((a) => /^(-w|--web|-i|--info)$/.test(a));
-  }
-  const options = args.filter((a) => a.startsWith("-"));
-  const positional = args.filter((a) => !a.startsWith("-"));
-  switch (name) {
-    case "branch":
-      return positional.length === 0 && !options.some((o) => /^(-[dDmMcCuf]|--(delete|move|copy|force|set-upstream|unset-upstream|edit-description))/.test(o));
-    case "tag":
-      return !options.some((o) => /^(-[dafsmFue]|--(delete|annotate|force|sign|message|file|edit|local-user|create-reflog))/.test(o)) &&
-        (positional.length === 0 || options.some((o) => o === "-l" || o === "--list"));
-    case "remote":
-      // `remote show` contacts the remote (and runs core.sshCommand) unless given -n.
-      return positional.length === 0 || positional[0] === "get-url" || (positional[0] === "show" && options.includes("-n"));
-    case "stash":
-      return ["list", "show"].includes(positional[0]);
-    case "config":
-      return (options.some((o) => ["--get", "--get-all", "--get-regexp", "--list", "-l"].includes(o)) || ["get", "list"].includes(positional[0])) &&
-        !options.some((o) => /^(-e|--edit|--add|--unset|--unset-all|--replace-all|--rename-section|--remove-section)$/.test(o));
-    case "worktree":
-      return positional[0] === "list";
-    case "reflog":
-      return positional.length === 0 || positional[0] === "show";
-    default:
-      return false;
-  }
+  return { name: null, args: [] };
 }
 
 // Literal mentions of ~/secrets anywhere in a line (a last net for what parsing misses).
@@ -856,7 +859,7 @@ function mentionsSecrets(token, home) {
   return forms.some((f) => {
     const at = value.indexOf(f);
     return at !== -1 && (at + f.length === value.length || !/[A-Za-z0-9_.-]/.test(value[at + f.length])) &&
-      (at === 0 || /[\s='"(:]/.test(value[at - 1]));
+      (at === 0 || !/[/.]/.test(value[at - 1])); // also stuck to an option: -f$HOME/secrets
   });
 }
 
@@ -885,6 +888,7 @@ function forbiddenReason(argv, home) {
     const writes = Object.hasOwn(GH_WRITES, group) && (GH_WRITES[group] === null || GH_WRITES[group].includes(action));
     const apiWrite = group === "api" && words.some((w, i) =>
       ((w === "-X" || w === "--method") && !/^get$/i.test(words[i + 1] ?? "")) || /^--method=(?!get$)/i.test(w) ||
+      /^-X(?!(get)?$)/i.test(w) ||
       /^(-f|-F|--field|--raw-field|--input)/.test(w));
     if (writes || apiWrite) {
       return "Changing things on GitHub is not done in a delegated job: Claude does it, with the user's OK.";
@@ -907,246 +911,237 @@ function forbiddenReason(argv, home) {
   return null;
 }
 
+// --- Read-only commands: an allowlist -----------------------------------------------------
+//
+// A command passes on its own only if all of it is known: a tool from this list, called by
+// its name as written (no wrapper, assignment, shell or path around it, except the system
+// folders), with options from its list spelled in full (GNU tools also take abbreviations
+// and grouped letters: anything not listed goes to Claude), and words with no variables,
+// globs, braces or substitutions. agy reads and searches files with its own tools, which
+// need no command at all.
+
+const NUM = /^\d+$/;
+const SIGNED = /^[+-]?\d+$/;
+const ANY = /^[\s\S]*$/;
+// git formats: %G… asks gpg to check signatures, and gpg is a program of its own.
+const FORMAT = /^(?![\s\S]*%G)[\s\S]*$/;
+const SED_PRINT = /^(\d+|\$)(,(\d+|\$))?p$/;
+const count = (min, max = Infinity) => (words) => words.length >= min && words.length <= max;
+
+// spec: flags (exact options), letters (one-letter options that may be grouped, as in -la),
+// values (options with a value: "-n" takes the next word or an attached one, -n5; "--lines="
+// the text after "="; each with the test its value must pass), digits (-5), positionals (a
+// test on the other words).
+export function optionsAre(args, spec) {
+  const words = [];
+  const values = spec.values ?? {};
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === "--") {
+      words.push(...args.slice(i + 1));
+      break;
+    }
+    if (!a.startsWith("-") || a === "-") {
+      words.push(a);
+      continue;
+    }
+    if (spec.flags?.includes(a) || (spec.digits && /^-\d+$/.test(a))) {
+      continue;
+    }
+    const eq = a.indexOf("=");
+    if (a.startsWith("--") && eq !== -1) {
+      const key = a.slice(0, eq + 1);
+      if (Object.hasOwn(values, key) && values[key].test(a.slice(eq + 1))) {
+        continue;
+      }
+      return false;
+    }
+    if (Object.hasOwn(values, a)) {
+      if (i + 1 >= args.length || !values[a].test(args[i + 1])) {
+        return false;
+      }
+      i += 1;
+      continue;
+    }
+    if (!a.startsWith("--")) {
+      const short = a.slice(0, 2);
+      if (a.length > 2 && Object.hasOwn(values, short)) {
+        if (values[short].test(a.slice(2))) {
+          continue;
+        }
+        return false;
+      }
+      if (spec.letters && [...a.slice(1)].every((ch) => spec.letters.includes(ch))) {
+        continue;
+      }
+    }
+    return false;
+  }
+  return spec.positionals ? spec.positionals(words) : true;
+}
+
+const GIT_DIFF_FLAGS = [
+  "-p", "--patch", "-s", "--no-patch", "--stat", "--numstat", "--shortstat", "--name-only", "--name-status", "--summary",
+  "--compact-summary", "--raw", "--word-diff", "--color=never", "--no-color", "--minimal", "--patience", "--histogram",
+  "-w", "--ignore-all-space", "-b", "--ignore-space-change", "--ignore-blank-lines", "--no-ext-diff", "--no-textconv",
+  "--no-renames", "-M", "--find-renames", "-R", "-z", "--abbrev", "--full-index", "--check"
+];
+const GIT_DIFF_VALUES = {
+  "-U": NUM, "--unified=": NUM, "--stat=": /^\d+(,\d+){0,2}$/, "--diff-filter=": /^[ACDMRTUXBacdmrtuxb*]+$/,
+  "--word-diff=": /^(color|plain|porcelain|none)$/, "--abbrev=": NUM
+};
+const GIT_LOG_FLAGS = [
+  ...GIT_DIFF_FLAGS, "--oneline", "--graph", "--decorate", "--no-decorate", "--all", "--branches", "--tags", "--remotes",
+  "--reverse", "--no-merges", "--merges", "--first-parent", "--follow", "--abbrev-commit", "--no-abbrev-commit",
+  "--date-order", "--topo-order", "--author-date-order", "--left-right", "--cherry-pick", "--source", "--full-history",
+  "--no-walk", "--boundary", "-i", "--regexp-ignore-case", "--all-match", "--invert-grep"
+];
+const GIT_LOG_VALUES = {
+  ...GIT_DIFF_VALUES, "-n": NUM, "--max-count=": NUM, "--skip=": NUM, "--format=": FORMAT, "--pretty=": FORMAT,
+  "--date=": ANY, "--since=": ANY, "--until=": ANY, "--after=": ANY, "--before=": ANY, "--author=": ANY,
+  "--committer=": ANY, "--grep=": ANY, "-S": ANY, "-G": ANY, "--decorate=": /^(short|full|auto|no)$/
+};
+const UNTRACKED = /^(no|normal|all)$/;
+const GIT_READ_ONLY = {
+  status: {
+    letters: "sbzv",
+    flags: ["-u", "--short", "--branch", "--porcelain", "--long", "--verbose", "--ignored", "--ahead-behind", "--no-ahead-behind", "--show-stash", "--no-renames"],
+    values: { "--porcelain=": /^v[12]$/, "-u": UNTRACKED, "--untracked-files=": UNTRACKED, "--ignored=": /^(traditional|matching|no)$/ }
+  },
+  diff: { flags: [...GIT_DIFF_FLAGS, "--cached", "--staged", "--merge-base", "--exit-code", "--quiet"], values: GIT_DIFF_VALUES },
+  log: { flags: GIT_LOG_FLAGS, digits: true, values: GIT_LOG_VALUES },
+  show: { flags: GIT_LOG_FLAGS, digits: true, values: GIT_LOG_VALUES },
+  blame: {
+    letters: "wMCeslftnc",
+    flags: ["--porcelain", "--line-porcelain", "--root", "--show-name", "--show-number", "--show-email"],
+    values: { "-L": ANY, "--date=": ANY }
+  },
+  "ls-files": {
+    letters: "cdmosuz",
+    flags: ["--cached", "--deleted", "--modified", "--others", "--stage", "--unmerged", "--exclude-standard", "--error-unmatch", "--full-name", "--directory", "--no-empty-directory"]
+  },
+  "rev-parse": {
+    flags: ["--show-toplevel", "--abbrev-ref", "--short", "--verify", "--quiet", "-q", "--is-inside-work-tree", "--is-inside-git-dir",
+      "--is-bare-repository", "--show-prefix", "--show-cdup", "--git-dir", "--absolute-git-dir", "--git-common-dir", "--symbolic-full-name"],
+    values: { "--short=": NUM }
+  },
+  grep: {
+    letters: "nivwclLhHEFIo",
+    flags: ["--cached", "--line-number", "--ignore-case", "--invert-match", "--word-regexp", "--count", "--files-with-matches",
+      "--files-without-match", "--extended-regexp", "--fixed-strings", "--basic-regexp", "-P", "--perl-regexp", "--all-match",
+      "--heading", "--break", "--color=never", "--no-color", "--full-name", "-q", "--quiet"],
+    values: { "-e": ANY, "-A": NUM, "-B": NUM, "-C": NUM, "-m": NUM, "--max-count=": NUM, "--context=": NUM }
+  },
+  branch: { letters: "arv", flags: ["--all", "--remotes", "--verbose", "--show-current", "--no-color", "--color=never"], positionals: count(0, 0) },
+  describe: { flags: ["--tags", "--always", "--long", "--all", "--exact-match", "--first-parent", "--contains"], values: { "--abbrev=": NUM, "--match=": ANY } },
+  "merge-base": { flags: ["--is-ancestor", "--all"], positionals: count(1) },
+  "rev-list": { flags: ["--count", "--all", "--no-merges", "--first-parent", "--reverse", "--left-right"], digits: true, values: { "-n": NUM, "--max-count=": NUM, "--since=": ANY, "--until=": ANY } }
+};
+
+// git's own options before the subcommand: only these (no -C, -c, --git-dir, --work-tree,
+// --exec-path…). remote, tag and stash only list.
+function gitIsReadOnly(args) {
+  let i = 0;
+  while (i < args.length && ["--no-pager", "-P", "--no-optional-locks"].includes(args[i])) {
+    i += 1;
+  }
+  const [sub, ...rest] = args.slice(i);
+  switch (sub) {
+    case undefined:
+      return false;
+    case "--version":
+      return rest.length === 0;
+    case "remote":
+      return rest.length === 0 || (rest.length === 1 && ["-v", "--verbose"].includes(rest[0]));
+    case "tag":
+      return rest.length === 0 || (["-l", "--list"].includes(rest[0]) && rest.length <= 2 && !String(rest[1] ?? "").startsWith("-"));
+    case "stash":
+      return rest.length === 1 && rest[0] === "list";
+    default:
+      return Object.hasOwn(GIT_READ_ONLY, sub) && optionsAre(rest, GIT_READ_ONLY[sub]);
+  }
+}
+
+const GREP = {
+  letters: "nivcwxoqlLhHsEF",
+  flags: ["--color=never", "--line-number", "--ignore-case", "--invert-match", "--count", "--word-regexp", "--line-regexp", "--fixed-strings",
+    "--extended-regexp", "--files-with-matches", "--files-without-match", "--no-filename", "--with-filename", "--only-matching", "--quiet",
+    "--no-messages"],
+  values: { "-e": ANY, "-m": NUM, "-A": NUM, "-B": NUM, "-C": NUM, "--max-count=": NUM, "--regexp=": ANY }
+};
+const LINES = { letters: "qvz", digits: true, values: { "-n": SIGNED, "-c": SIGNED, "--lines=": SIGNED, "--bytes=": SIGNED } };
+const SUMS = { letters: "btz" };
+
+const READ_ONLY_TOOLS = {
+  ls: (a) => optionsAre(a, {
+    letters: "1aAlhtrSdFipsxgonG",
+    flags: ["--all", "--almost-all", "--human-readable", "--reverse", "--directory", "--classify", "--inode", "--size", "--color=never",
+      "--group-directories-first", "--full-time", "--no-group"]
+  }),
+  cat: (a) => optionsAre(a, { letters: "nbAsETv" }),
+  head: (a) => optionsAre(a, LINES),
+  tail: (a) => optionsAre(a, LINES),
+  wc: (a) => optionsAre(a, { letters: "lwcmL", flags: ["--lines", "--words", "--bytes", "--chars"] }),
+  tac: (a) => optionsAre(a, {}),
+  rev: (a) => optionsAre(a, {}),
+  pwd: (a) => optionsAre(a, { letters: "LP", positionals: count(0, 0) }),
+  echo: () => true,
+  true: (a) => a.length === 0,
+  basename: (a) => optionsAre(a, { letters: "az", values: { "-s": ANY } }),
+  dirname: (a) => optionsAre(a, { letters: "z" }),
+  realpath: (a) => optionsAre(a, { letters: "emqsz", flags: ["--no-symlinks"] }),
+  readlink: (a) => optionsAre(a, { letters: "femnqsvz" }),
+  uname: (a) => optionsAre(a, { letters: "asnrvmpio", positionals: count(0, 0) }),
+  whoami: (a) => a.length === 0,
+  id: (a) => optionsAre(a, { letters: "ugGnr", positionals: count(0, 1) }),
+  date: (a) => optionsAre(a, { letters: "uR", flags: ["--utc", "--rfc-email"], positionals: (w) => w.every((x) => x.startsWith("+")) }),
+  which: (a) => optionsAre(a, { letters: "a" }),
+  // Only `sed -n '<line>[,<line>]p' files`: printing a range of lines.
+  sed: (a) => a.length >= 2 && a[0] === "-n" && SED_PRINT.test(a[1]) && a.slice(2).every((f) => !f.startsWith("-")),
+  grep: (a) => optionsAre(a, GREP),
+  egrep: (a) => optionsAre(a, GREP),
+  fgrep: (a) => optionsAre(a, GREP),
+  sort: (a) => optionsAre(a, { letters: "bdfghiMnrsuV", values: { "-k": ANY, "-t": ANY } }),
+  uniq: (a) => optionsAre(a, { letters: "cdiu", values: { "-f": NUM, "-s": NUM, "-w": NUM }, positionals: count(0, 1) }),
+  cut: (a) => optionsAre(a, { letters: "sz", values: { "-d": ANY, "-f": ANY, "-c": ANY, "-b": ANY } }),
+  tr: (a) => optionsAre(a, { letters: "cCdst", positionals: count(1, 2) }),
+  diff: (a) => optionsAre(a, { letters: "uqwbBiaNt", flags: ["--brief", "--color=never", "--text"], values: { "-U": NUM, "--unified=": NUM }, positionals: count(2, 2) }),
+  cmp: (a) => optionsAre(a, { letters: "bls", positionals: count(2, 2) }),
+  sha256sum: (a) => optionsAre(a, SUMS),
+  sha1sum: (a) => optionsAre(a, SUMS),
+  sha512sum: (a) => optionsAre(a, SUMS),
+  md5sum: (a) => optionsAre(a, SUMS),
+  git: gitIsReadOnly
+};
+
 function writesFile(redirects) {
   return redirects.some(({ op, target }) => op.includes(">") && !SAFE_SINKS.has(target));
 }
 
-// Option values that are not paths, so they are not counted as positionals.
-function positionals(args, valueOptions) {
-  const out = [];
-  for (let i = 0; i < args.length; i += 1) {
-    if (valueOptions.includes(args[i])) {
-      i += 1;
-    } else if (args[i] === "--") {
-      out.push(...args.slice(i + 1));
-      break;
-    } else if (!args[i].startsWith("-") || args[i] === "-") {
-      out.push(args[i]);
-    }
-  }
-  return out;
-}
-
-// A sed script that only prints and edits the stream: addresses, then p d q = l n N g G h H
-// x z P F, s/…/…/ with g p i I m M or a number, y/…/…/, and blocks. No e, w, r, a, i, c,
-// labels…
-export function sedScriptIsSafe(script) {
-  const s = String(script);
-  let i = 0;
-  const regex = (delim) => {
-    while (i < s.length && s[i] !== delim) {
-      i += s[i] === "\\" ? 2 : 1;
-    }
-    if (i >= s.length) {
-      return false;
-    }
-    i += 1;
-    return true;
-  };
-  const address = () => {
-    if (/\d/.test(s[i] ?? "")) {
-      while (/[\d~]/.test(s[i] ?? "")) {
-        i += 1;
-      }
-      return true;
-    }
-    if (s[i] === "$") {
-      i += 1;
-      return true;
-    }
-    if (s[i] === "/" || s[i] === "\\") {
-      const custom = s[i] === "\\";
-      const delim = custom ? s[i + 1] : "/";
-      if (!delim || /[\s\\]/.test(delim)) {
-        return null;
-      }
-      i += custom ? 2 : 1;
-      if (!regex(delim)) {
-        return null;
-      }
-      while (/[IM]/.test(s[i] ?? "")) {
-        i += 1;
-      }
-      return true;
-    }
-    return false;
-  };
-  const spaces = () => {
-    while (s[i] === " " || s[i] === "\t") {
-      i += 1;
-    }
-  };
-  const SIMPLE = new Set(["p", "d", "D", "q", "Q", "=", "l", "n", "N", "g", "G", "h", "H", "x", "z", "P", "F", "{", "}"]);
-  while (true) {
-    while (i < s.length && /[\s;]/.test(s[i])) {
-      i += 1;
-    }
-    if (i >= s.length) {
-      return true;
-    }
-    if (s[i] === "#") {
-      while (i < s.length && s[i] !== "\n") {
-        i += 1;
-      }
-      continue;
-    }
-    const first = address();
-    if (first === null) {
-      return false;
-    }
-    if (first) {
-      spaces();
-      if (s[i] === ",") {
-        i += 1;
-        spaces();
-        if (s[i] === "+" || s[i] === "~") {
-          i += 1;
-          if (!/\d/.test(s[i] ?? "")) {
-            return false;
-          }
-          while (/\d/.test(s[i] ?? "")) {
-            i += 1;
-          }
-        } else if (!address()) {
-          return false;
-        }
-      }
-    }
-    spaces();
-    if (s[i] === "!") {
-      i += 1;
-      spaces();
-    }
-    const c = s[i];
-    if (c === undefined) {
-      return false;
-    }
-    i += 1;
-    if (SIMPLE.has(c)) {
-      if (["q", "Q", "l"].includes(c)) {
-        spaces();
-        while (/\d/.test(s[i] ?? "")) {
-          i += 1;
-        }
-      }
-      continue;
-    }
-    if (c === "s" || c === "y") {
-      const delim = s[i];
-      if (!delim || /[\s\\]/.test(delim)) {
-        return false;
-      }
-      i += 1;
-      if (!regex(delim) || !regex(delim)) {
-        return false;
-      }
-      while (c === "s" && /[gpiImM0-9]/.test(s[i] ?? "")) {
-        i += 1;
-      }
-      continue;
-    }
-    return false;
-  }
-}
-
-function sedIsReadOnly(args) {
-  if (args.includes("--sandbox") && !args.some((a) => /^-[a-zA-Z]*i/.test(a) || a.startsWith("--in-place"))) {
-    return true; // GNU sed --sandbox refuses e, w and r itself
-  }
-  const scripts = [];
-  let named = false; // a script came from -e
-  let positional = false;
-  for (let i = 0; i < args.length; i += 1) {
-    const a = args[i];
-    if (a === "-e" || a === "--expression") {
-      if (i + 1 >= args.length) {
-        return false;
-      }
-      scripts.push(args[i + 1]);
-      named = true;
-      i += 1;
-    } else if (a.startsWith("--expression=")) {
-      scripts.push(a.slice("--expression=".length));
-      named = true;
-    } else if (["--quiet", "--silent", "--regexp-extended", "--separate", "--unbuffered", "--null-data", "--posix", "--debug"].includes(a) || /^-[nErsuz]+$/.test(a)) {
-      // printing options
-    } else if (/^-[nErsuz]*e$/.test(a)) {
-      if (i + 1 >= args.length) {
-        return false;
-      }
-      scripts.push(args[i + 1]);
-      named = true;
-      i += 1;
-    } else if (a === "--") {
-      break;
-    } else if (a.startsWith("-") && a !== "-") {
-      return false; // -i, -f, -l, --in-place, --file…
-    } else if (!named && !positional) {
-      scripts.push(a);
-      positional = true;
-    }
-  }
-  return scripts.length > 0 && scripts.every(sedScriptIsSafe);
-}
-
+// Searches that walk folders: in a folder that holds ~/secrets they read it.
 function recursiveReader(argv) {
   const [cmd, ...rest] = argv;
-  if (cmd === "rg" || cmd === "ag") {
+  if (["rg", "ag", "ack", "fd", "fdfind", "find", "tree", "du"].includes(cmd)) {
     return true;
   }
-  if (["grep", "egrep", "fgrep"].includes(cmd)) {
+  if (["grep", "egrep", "fgrep", "zgrep"].includes(cmd)) {
     return rest.some((a, i) => /^-[a-zA-Z]*[rR]/.test(a) || /^--(recursive|dereference-recursive|directories=recurse)$/.test(a) || (a === "-d" && rest[i + 1] === "recurse"));
   }
   if (cmd === "diff") {
     return rest.some((a) => /^-[a-zA-Z]*r/.test(a) || a === "--recursive");
   }
+  if (cmd === "git") {
+    const { name, args } = gitSubcommand(argv);
+    return name === "grep" && args.some((a) => /^--(no-index|untracked)$/.test(a));
+  }
   return false;
 }
 
-function isReadOnly({ argv, redirects, trusted, expands }) {
-  if (!trusted || expands || writesFile(redirects)) {
+function isReadOnly({ argv, redirects, trusted, expands, globs, direct }) {
+  if (!direct || !trusted || expands || globs || writesFile(redirects)) {
     return false;
   }
-  const [cmd] = argv;
-  const rest = argv.slice(1);
-  if (rest.length === 1 && ["--version", "--help", "-V", "-h"].includes(rest[0]) && (READ_ONLY.has(cmd) || VERSION_OK.has(cmd))) {
-    return true;
-  }
-  if (!READ_ONLY.has(cmd)) {
-    return false;
-  }
-  switch (cmd) {
-    case "git":
-      return gitIsReadOnly(argv);
-    case "sed":
-      return sedIsReadOnly(rest);
-    case "find":
-      return !rest.some((a) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(a));
-    case "sort":
-      return !rest.some((a) => /^-[a-zA-Z]*[oT]/.test(a) || /^--(output|compress-program|temporary-directory)/.test(a));
-    case "uniq":
-      return positionals(rest, ["-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"]).length <= 1;
-    case "xxd":
-      return !rest.some((a) => /^-r/.test(a)) &&
-        positionals(rest, ["-c", "-cols", "-g", "-groupsize", "-l", "-len", "-s", "-seek", "-o", "-offset", "-n", "-name"]).length <= 1;
-    case "tree":
-      return !rest.some((a) => /^-[a-zA-Z]*[oR]/.test(a) || a.startsWith("--output"));
-    case "fd":
-    case "fdfind":
-      return !rest.some((a) => /^-[a-zA-Z]*[xX]/.test(a) || a.startsWith("--exec"));
-    case "rg":
-      return !rest.some((a) => a === "--pre" || a.startsWith("--pre="));
-    case "ag":
-      return !rest.some((a) => a.startsWith("--pager"));
-    case "file":
-      return !rest.some((a) => /^-[a-zA-Z]*C/.test(a) || a === "--compile");
-    case "date":
-      return !rest.some((a) => /^-s/.test(a) || a.startsWith("--set"));
-    case "hostname":
-      return rest.every((a) => a.startsWith("-") && !["-F", "--file", "-b", "--boot"].includes(a));
-    default:
-      return true;
-  }
+  return Object.hasOwn(READ_ONLY_TOOLS, argv[0]) && READ_ONLY_TOOLS[argv[0]](argv.slice(1));
 }
 
 // Classifies a whole command line: { kind: "forbidden"|"read-only"|"command", reason }.
@@ -1155,20 +1150,22 @@ export function classifyCommand(line, { home = os.homedir(), cwd = null } = {}) 
   const { commands, opaque } = simpleCommands(line);
   const forbidden = (reason) => ({ kind: "forbidden", reason });
   const SECRETS = "~/secrets is off limits.";
-  let dir = cwd;
+  // The folders a command may run in: a cd may or may not have run (a subshell, a branch, a
+  // pipe), so each one adds a folder instead of replacing it. null: a folder we cannot know.
+  let dirs = [cwd];
   for (const c of commands) {
     const why = forbiddenReason(c.argv, home);
     if (why) {
       return forbidden(why);
     }
     const targets = c.redirects.map((r) => r.target);
-    if ([...c.words, ...targets].some((w) => wordInSecrets(w, { home, cwd: dir }))) {
+    if ([...c.words, ...targets].some((w) => dirs.some((dir) => wordInSecrets(w, { home, cwd: dir })))) {
       return forbidden(SECRETS);
     }
     if (recursiveReader(c.argv)) {
       const places = c.argv.slice(1).filter((a) => !a.startsWith("-")).map((a) => expandHome(a, home));
-      const absolute = places.filter((a) => a.startsWith("/") || dir).map((a) => (a.startsWith("/") ? a : `${dir}/${a}`));
-      if (absolute.some((a) => holdsSecrets(a, home)) || (places.length <= 1 && dir && holdsSecrets(dir, home))) {
+      const absolute = places.flatMap((a) => (a.startsWith("/") ? [a] : dirs.filter(Boolean).map((dir) => `${dir}/${a}`)));
+      if (absolute.some((a) => holdsSecrets(a, home)) || dirs.some((dir) => dir && holdsSecrets(dir, home))) {
         return forbidden(`${SECRETS} Search inside the project, not in a folder that holds ~/secrets.`);
       }
     }
@@ -1178,16 +1175,18 @@ export function classifyCommand(line, { home = os.homedir(), cwd = null } = {}) 
     }
     if (c.argv[0] === "cd" || c.argv[0] === "pushd") {
       const target = c.argv.slice(1).find((a) => !a.startsWith("-") || a === "-");
+      let next;
       if (target === undefined) {
-        dir = home;
-      } else if (target === "-" || c.expands || GLOB.test(target)) {
-        dir = null;
+        next = [home];
+      } else if (target === "-" || c.expands || c.globs || GLOB.test(target)) {
+        next = [null];
       } else {
         const v = expandHome(target, home);
-        dir = v.startsWith("/") ? realPath(v) : dir ? realPath(v, { cwd: dir }) : null;
+        next = dirs.map((dir) => (v.startsWith("/") ? realPath(v) : dir ? realPath(v, { cwd: dir }) : null));
       }
+      dirs = [...new Set([...dirs, ...next])];
     } else if (c.argv[0] === "popd") {
-      dir = null;
+      dirs = [...new Set([...dirs, null])];
     }
   }
   if (mentionsSecrets(line, home)) {
@@ -1198,7 +1197,7 @@ export function classifyCommand(line, { home = os.homedir(), cwd = null } = {}) 
   }
   return {
     kind: "command",
-    reason: opaque ? "the line hides part of itself ($(…), backticks, eval or unusual quoting)" : "command that may change things"
+    reason: opaque ? "the line hides part of itself ($(…), backticks, eval or unusual quoting)" : "a command outside the read-only list"
   };
 }
 

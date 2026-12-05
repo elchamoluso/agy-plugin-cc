@@ -183,16 +183,32 @@ test("P1: cancel and the time limit also work while agy hangs at start", async (
   assert.equal((await run(slow.job)).status, "timeout");
 });
 
-test("P1: a second cancel does not wait for an agy that ignores the first", async () => {
+test("P1: one cancel seen twice keeps the grace; a second cancel does not wait for an agy that ignores the first", async () => {
   const { job, log } = setup([[{ stubborn: true }]]);
   const broker = run(job);
   await waitFor(() => fakeLog(log).some((e) => e.in?.method === "session/prompt"));
   const started = Date.now();
   writeControl(job.dir, "cancel");
   await waitFor(() => fakeLog(log).some((e) => e.in?.method === "session/cancel"));
-  writeControl(job.dir, "cancel");
+  writeControl(job.dir, "cancel"); // the same cancel again (a signal and the control file)
+  await new Promise((r) => setTimeout(r, 1000));
+  assert.ok(!readEvents(job.dir).some((e) => e.action === "kill"), "agy keeps its grace after one cancel");
+  await new Promise((r) => setTimeout(r, 1200));
+  writeControl(job.dir, "cancel"); // asked again
   assert.equal((await broker).status, "cancelled");
+  assert.ok(readEvents(job.dir).some((e) => e.action === "kill" && /again/.test(e.reason)));
   assert.ok(Date.now() - started < 8000, "it did not wait out the 10 s grace");
+});
+
+test("P1: a tool call update never drops what agy reported before", async () => {
+  const { mergeCall } = await import("../scripts/lib/broker.mjs");
+  const first = { kind: "execute", title: "cat token", rawInput: { CommandLine: "cat token", Cwd: "/x/secrets" }, locations: [{ path: "/x/secrets/token" }] };
+  const merged = mergeCall(first, { toolCallId: "t", rawInput: {}, locations: [] });
+  assert.deepEqual(merged.rawInput, first.rawInput);
+  assert.deepEqual(merged.locations, first.locations);
+  const partial = mergeCall(first, { rawInput: { CommandLine: "ls" }, locations: [{ path: "/y" }] });
+  assert.deepEqual(partial.rawInput, { CommandLine: "ls", Cwd: "/x/secrets" });
+  assert.deepEqual(partial.locations, [{ path: "/x/secrets/token" }, { path: "/y" }]);
 });
 
 test("P1: requests never stay open: cancel, close and an earlier broker's leftovers are answered", async () => {
@@ -258,4 +274,35 @@ test("P2: a new model's own thinking level is set when asked", async () => {
   await run(job);
   const config = fakeLog(log).filter((e) => e.in?.method === "session/set_config_option").map((e) => [e.in.params.configId, e.in.params.value]);
   assert.deepEqual(config, [["model", "gemini-4-carbon"], ["thought_level", "high"]]);
+});
+
+test("P1: a command that changes between the announcement and the request goes to Claude", async () => {
+  const { job } = setup([[
+    { tool: { id: "t1", title: "git status", kind: "execute", rawInput: { CommandLine: "git status" }, askedInput: { CommandLine: "git log -1" } }, permission: true },
+    { say: "done" }
+  ]]);
+  const broker = run(job);
+  const [asked] = await waitFor(() => pendingRequests(job.dir).length && pendingRequests(job.dir), { what: "an approval request" });
+  assert.equal(asked.command, "git log -1");
+  assert.match(asked.why, /changed/);
+  writeDecision(job.dir, asked.n, { decision: "deny", by: "claude" });
+  await waitFor(() => status(job) === "idle", { what: "idle" });
+  writeControl(job.dir, "close");
+  await broker;
+});
+
+test("P2: the broker lock is taken over once, and a live broker's lock is never removed", async () => {
+  const { lockBroker, unlockBroker } = await import("../scripts/lib/jobs.mjs");
+  const dir = tmpDir("agy-lock-");
+  fs.writeFileSync(path.join(dir, "broker.lock"), "999999999\n"); // a dead broker's
+  assert.equal(lockBroker(dir), true);
+  assert.equal(fs.readFileSync(path.join(dir, "broker.lock"), "utf8").trim(), String(process.pid));
+  assert.equal(fs.existsSync(path.join(dir, "broker.lock.d")), false);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["broker.lock"]);
+  unlockBroker(dir);
+  fs.writeFileSync(path.join(dir, "broker.lock"), `${process.ppid}\n`); // alive, but not a broker of this job
+  fs.mkdirSync(path.join(dir, "broker.lock.d")); // someone is taking it over right now
+  const t0 = Date.now();
+  assert.equal(lockBroker(dir), false);
+  assert.ok(Date.now() - t0 < 3000);
 });
