@@ -7,7 +7,8 @@
 //     "bareRequest"?: true (the permission request carries only the toolCallId) }
 //   { "sleep": ms }   { "hang": true }   { "stubborn": true } (hangs, ignoring session/cancel)
 //   { "plan": [ … ] }   { "exit": code }
-// Every message it receives is appended to FAKE_AGY_LOG (with the argv first).
+// Every message it receives is appended to FAKE_AGY_LOG (with the argv, the folder and the
+// GIT_* and PAGER variables first).
 
 import fs from "node:fs";
 import readline from "node:readline";
@@ -15,7 +16,8 @@ import readline from "node:readline";
 const scenario = JSON.parse(fs.readFileSync(process.env.FAKE_AGY_SCENARIO, "utf8"));
 const logFile = process.env.FAKE_AGY_LOG;
 const log = (entry) => logFile && fs.appendFileSync(logFile, `${JSON.stringify(entry)}\n`);
-log({ argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid });
+const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => /^(GIT_|PAGER$)/.test(k)));
+log({ argv: process.argv.slice(2), cwd: process.cwd(), pid: process.pid, env: gitEnv });
 if (process.argv[2] === "--version") {
   process.stdout.write("fake-agy 1.5.24\n");
   process.exit(0);

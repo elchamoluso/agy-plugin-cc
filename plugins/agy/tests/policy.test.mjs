@@ -342,3 +342,51 @@ test("codex review: git's diffs pass on their own only with external diffs and t
   git("diff");
   assert.equal(fs.existsSync(pwned), true, "without them, git runs it (the trap works)");
 });
+
+test("codex review (3rd): a safety option eaten as another option's value does not count", () => {
+  // git reads -S, -G, -n, -L… with their value in the next word: there, --no-textconv is what
+  // -S looks for, and textconv stays on.
+  for (const line of ["git log -S --no-textconv -p --no-ext-diff", "git log -G --no-ext-diff --no-textconv -p",
+    "git log -S --no-ext-diff --no-textconv", "git blame -L --no-textconv a.js", "git log -p --no-ext-diff -- --no-textconv",
+    "git log -n --no-textconv -p --no-ext-diff"]) {
+    assert.equal(ro(line), "command", line);
+  }
+  for (const line of ["git log -S foo --no-ext-diff --no-textconv", "git log -Sfoo -p --no-ext-diff --no-textconv",
+    "git log -G 'a|b' --no-textconv --no-ext-diff", "git blame -L 1,9 --no-textconv a.js", "git log --grep=--no-textconv --oneline"]) {
+    assert.equal(ro(line), "read-only", line);
+  }
+  // -S alone (pickaxe) compares the contents, with textconv: it needs both options too.
+  assert.equal(ro("git log -S foo --oneline"), "command");
+});
+
+test("codex review (3rd): a format name from the configuration may hold %G (gpg)", () => {
+  for (const line of ["git log --pretty=mine", "git log --format=mine -3", "git show --pretty=x --no-ext-diff --no-textconv",
+    "git log --pretty=format:%G?", "git log --format=%GS"]) {
+    assert.equal(ro(line), "command", line);
+  }
+  for (const line of ["git log --pretty=oneline", "git log --format=fuller -1", "git log --format=%h%x09%s", "git log --pretty=format:%h",
+    "git log --format=tformat:x", "git log '--format=%h %an'"]) {
+    assert.equal(ro(line), "read-only", line);
+  }
+});
+
+test("env - (an empty environment) does not hide the command from the forbidden rules", () => {
+  assert.equal(ro("env - git push"), "forbidden");
+  assert.equal(ro("env -i -u X git push origin main"), "forbidden");
+  // A wrapper that drops git's environment (env -u, env -i, exec -c) never lets git through on its own.
+  for (const line of ["env -u GIT_CONFIG_COUNT git status", "env -i git log --oneline", "env - git status", "exec -c git status",
+    "env --unset=GIT_PAGER git log --oneline", "GIT_CONFIG_COUNT=0 git status", "unset GIT_PAGER; git log --oneline"]) {
+    assert.equal(ro(line), "command", line);
+  }
+});
+
+test("codex review (3rd), kit: programs the firewall does not look into come to Claude, and are denied in read-only", () => {
+  // The firewall (agentes-global) only follows the writes of the commands it knows: flock, a
+  // shell with a script or python3 pass it without analysis. Here is the barrier that stops them.
+  const call = (line) => ({ kind: "execute", title: line, rawInput: { CommandLine: line } });
+  for (const line of ["flock /tmp/candado touch /tmp/fuera", "bash /tmp/ordenes.sh", "sh ./x.sh", "python3 x.py", "node x.js",
+    "make", "chrt 1 touch /tmp/fuera", "unshare -r touch /tmp/fuera", "busybox sh x.sh", "./x.sh"]) {
+    assert.equal(decide(call(line), { approve: "commands" }).action, "ask", line);
+    assert.equal(decide(call(line), { approve: "read-only" }).action, "deny", line);
+  }
+});

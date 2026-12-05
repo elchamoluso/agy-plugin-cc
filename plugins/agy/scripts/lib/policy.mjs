@@ -454,7 +454,7 @@ export function simpleCommands(line, depth = 0) {
             k += 1;
             continue;
           }
-          if (!a.startsWith("-") || a === "-") {
+          if (!a.startsWith("-") || (a === "-" && name !== "env")) {
             break;
           }
           if (name === "env" && (a === "-S" || a === "--split-string" || a.startsWith("--split-string=") || /^-[a-zA-Z]*S/.test(a))) {
@@ -923,8 +923,11 @@ function forbiddenReason(argv, home) {
 const NUM = /^\d+$/;
 const SIGNED = /^[+-]?\d+$/;
 const ANY = /^[\s\S]*$/;
-// git formats: %G… asks gpg to check signatures, and gpg is a program of its own.
-const FORMAT = /^(?![\s\S]*%G)[\s\S]*$/;
+// git formats: %G… asks gpg to check signatures, and gpg is a program of its own. A name that
+// is not one of git's own formats is an alias from the configuration (pretty.<name>), which may
+// hold a %G of its own; a value with a "%" is always a format, never an alias.
+const BUILTIN_FORMAT = /^(oneline|short|medium|full|fuller|reference|email|raw|mboxrd)$/;
+const FORMAT = { test: (v) => !v.includes("%G") && (BUILTIN_FORMAT.test(v) || v.includes("%") || /^t?format:/.test(v)) };
 const SED_PRINT = /^(\d+|\$)(,(\d+|\$))?p$/;
 const count = (min, max = Infinity) => (words) => words.length >= min && words.length <= max;
 
@@ -932,8 +935,13 @@ const count = (min, max = Infinity) => (words) => words.length >= min && words.l
 // values (options with a value: "-n" takes the next word or an attached one, -n5; "--lines="
 // the text after "="; each with the test its value must pass), digits (-5), positionals (a
 // test on the other words).
-export function optionsAre(args, spec) {
+// Reads the words once, the way the program does: returns null if one is not allowed, or
+// { used, words }: `used` the options that take effect (a flag, a letter as "-x", a value's
+// key as "-S" or "--grep="), `words` the other words. A word eaten as a value is in neither:
+// in `git log -S --no-textconv` the --no-textconv is what -S looks for, not an option.
+export function parseOptions(args, spec) {
   const words = [];
+  const used = [];
   const values = spec.values ?? {};
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
@@ -946,20 +954,23 @@ export function optionsAre(args, spec) {
       continue;
     }
     if (spec.flags?.includes(a) || (spec.digits && /^-\d+$/.test(a))) {
+      used.push(a);
       continue;
     }
     const eq = a.indexOf("=");
     if (a.startsWith("--") && eq !== -1) {
       const key = a.slice(0, eq + 1);
       if (Object.hasOwn(values, key) && values[key].test(a.slice(eq + 1))) {
+        used.push(key);
         continue;
       }
-      return false;
+      return null;
     }
     if (Object.hasOwn(values, a)) {
       if (i + 1 >= args.length || !values[a].test(args[i + 1])) {
-        return false;
+        return null;
       }
+      used.push(a);
       i += 1;
       continue;
     }
@@ -967,17 +978,24 @@ export function optionsAre(args, spec) {
       const short = a.slice(0, 2);
       if (a.length > 2 && Object.hasOwn(values, short)) {
         if (values[short].test(a.slice(2))) {
+          used.push(short);
           continue;
         }
-        return false;
+        return null;
       }
       if (spec.letters && [...a.slice(1)].every((ch) => spec.letters.includes(ch))) {
+        used.push(...[...a.slice(1)].map((ch) => `-${ch}`));
         continue;
       }
     }
-    return false;
+    return null;
   }
-  return spec.positionals ? spec.positionals(words) : true;
+  return { used, words };
+}
+
+export function optionsAre(args, spec) {
+  const parsed = parseOptions(args, spec);
+  return parsed !== null && (spec.positionals ? spec.positionals(parsed.words) : true);
 }
 
 const GIT_DIFF_FLAGS = [
@@ -1040,17 +1058,16 @@ const GIT_READ_ONLY = {
 
 // diff, show, log with a diff and blame may run programs from git's configuration: an
 // external diff, or a textconv filter that a .gitattributes in the work tree can switch on.
-// They pass on their own only with both switched off, before any "--".
+// They pass on their own only with both switched off by options that take effect: not after
+// "--", and not as the value of another option (`-S --no-textconv`).
 const SAFE_DIFF = ["--no-ext-diff", "--no-textconv"];
 const DIFF_VALUE_KEYS = Object.keys(GIT_DIFF_VALUES);
-function showsDiff(args) {
-  return args.some((a) => a === "--follow" || /^-[SG]/.test(a) || GIT_DIFF_FLAGS.includes(a) || DIFF_VALUE_KEYS.some((k) => a.startsWith(k)));
+function showsDiff(used) {
+  return used.some((u) => u === "--follow" || u === "-S" || u === "-G" || GIT_DIFF_FLAGS.includes(u) || DIFF_VALUE_KEYS.includes(u));
 }
-function diffIsSafe(sub, args) {
-  const end = args.indexOf("--");
-  const options = end === -1 ? args : args.slice(0, end);
-  const needs = sub === "diff" || sub === "show" || (sub === "log" && showsDiff(options)) ? SAFE_DIFF : sub === "blame" ? ["--no-textconv"] : [];
-  return needs.every((f) => options.includes(f));
+function diffIsSafe(sub, used) {
+  const needs = sub === "diff" || sub === "show" || (sub === "log" && showsDiff(used)) ? SAFE_DIFF : sub === "blame" ? ["--no-textconv"] : [];
+  return needs.every((f) => used.includes(f));
 }
 
 // git's own options before the subcommand: only these (no -C, -c, --git-dir, --work-tree,
@@ -1072,8 +1089,11 @@ function gitIsReadOnly(args) {
       return rest.length === 0 || (["-l", "--list"].includes(rest[0]) && rest.length <= 2 && !String(rest[1] ?? "").startsWith("-"));
     case "stash":
       return rest.length === 1 && rest[0] === "list";
-    default:
-      return Object.hasOwn(GIT_READ_ONLY, sub) && optionsAre(rest, GIT_READ_ONLY[sub]) && diffIsSafe(sub, rest);
+    default: {
+      const spec = GIT_READ_ONLY[sub];
+      const parsed = Object.hasOwn(GIT_READ_ONLY, sub) ? parseOptions(rest, spec) : null;
+      return parsed !== null && (!spec.positionals || spec.positionals(parsed.words)) && diffIsSafe(sub, parsed.used);
+    }
   }
 }
 

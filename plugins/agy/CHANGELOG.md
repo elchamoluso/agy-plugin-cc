@@ -32,6 +32,19 @@ están en las pruebas.
 - `git diff`, `git show`, `git log` con diferencias y `git blame` solo pasan solos con
   `--no-ext-diff --no-textconv` (hallazgo del codex review): sin ellas, git puede lanzar un diff
   externo o un filtro `textconv` de su configuración, y un `.gitattributes` del proyecto los activa.
+- Tercera revisión (codex review, sobre `64185d7`): las opciones de git se leen una vez, como lo
+  hace git, y `--no-ext-diff`/`--no-textconv` solo cuentan si son opciones de verdad
+  (`git log -S --no-textconv -p --no-ext-diff` ya no pasa solo: `-S` se come la opción como
+  valor). `--pretty=`/`--format=` solo con los formatos de git o una cadena con `%`: un nombre de
+  la configuración puede esconder un `%G`.
+- El broker arranca `agy` con git apagado por el entorno (`scripts/lib/git-env.mjs`, hallazgos
+  del codex review): sin hook de `core.fsmonitor`, sin paginador, sin gpg por
+  `log.showSignature` o `format.pretty`, y `git status` sin reescribir el índice
+  (`GIT_OPTIONAL_LOCKS=0`). En `read-only`, además, sin hooks (`git diff` refresca el índice y
+  lanzaría `post-index-change`) y sin los filtros que activa el `.gitattributes` del proyecto
+  (`GIT_ATTR_SOURCE` con el árbol vacío, el de sha1 o el de sha256). Probado con git de verdad y
+  con `agy`: las trampas dejan marca sin el entorno y ninguna con él.
+- `env -` ya no esconde la orden a las prohibiciones (`env - git push` se niega).
 - `gh api -XPOST` (método pegado) se niega como `-X POST`.
 - Las actualizaciones de una llamada de `agy` ya no borran lo que anunció: `rawInput` se fusiona
   campo a campo y se guardan todas las rutas. Si la orden cambia entre el anuncio y la petición,

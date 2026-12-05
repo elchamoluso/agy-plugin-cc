@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 
 import { AcpConnection, AcpError } from "./acp.mjs";
 import { decide, toolPaths } from "./policy.mjs";
+import { gitEnvironment, objectFormat } from "./git-env.mjs";
 import {
   answerOnce,
   appendEvent,
@@ -163,9 +164,12 @@ async function brokerBody(startJob, pollMs) {
   // --- agy ---------------------------------------------------------------------------
   const [bin, ...prefix] = job.agyCommand;
   const stderrFile = fs.openSync(path.join(dir, "agy-stderr.txt"), "a");
+  // git with the programs of its configuration switched off (lib/git-env.mjs): every command
+  // agy runs inherits it.
+  const format = job.approve === "read-only" ? objectFormat(job.cwd) : "sha1";
   const child = spawn(bin, [...prefix, "acp", `--log-file=${path.join(dir, "agy.log")}`], {
     cwd: job.cwd,
-    env: process.env,
+    env: gitEnvironment(process.env, { approve: job.approve, format }),
     detached: true,
     stdio: ["pipe", "pipe", stderrFile]
   });

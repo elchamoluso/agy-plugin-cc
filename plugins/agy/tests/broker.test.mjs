@@ -306,3 +306,55 @@ test("P2: the broker lock is taken over once, and a live broker's lock is never 
   assert.equal(lockBroker(dir), false);
   assert.ok(Date.now() - t0 < 3000);
 });
+
+test("codex review (3rd): agy runs with git's configured programs switched off", async () => {
+  const { spawnSync } = await import("node:child_process");
+  for (const approve of ["commands", "read-only"]) {
+    const root = tmpDir("agy-root-");
+    spawnSync("git", ["init", "-q", "--object-format=sha256", root]);
+    const { job, log } = setup([[{ say: "ok" }]], { root, job: { approve } });
+    process.env.GIT_CONFIG_PARAMETERS = "'core.fsmonitor'='/evil'";
+    const broker = run(job);
+    await waitFor(() => status(job) === "idle", { what: "idle" });
+    delete process.env.GIT_CONFIG_PARAMETERS;
+    writeControl(job.dir, "close");
+    await broker;
+    const { env } = fakeLog(log)[0];
+    const settings = Object.fromEntries(Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]));
+    assert.equal(settings["core.fsmonitor"], "false", approve);
+    assert.equal(settings["log.showSignature"], "false");
+    assert.deepEqual([env.GIT_PAGER, env.PAGER, env.GIT_OPTIONAL_LOCKS, env.GIT_CONFIG_PARAMETERS], ["cat", "cat", "0", undefined]);
+    if (approve === "read-only") {
+      assert.equal(settings["core.hooksPath"], "/dev/null");
+      assert.equal(env.GIT_ATTR_SOURCE, "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321");
+    } else {
+      assert.equal(settings["core.hooksPath"], undefined);
+      assert.equal(env.GIT_ATTR_SOURCE, undefined);
+    }
+  }
+});
+
+test("codex review (3rd), kit: what the firewall does not look into reaches Claude, or is denied in read-only", async () => {
+  const lines = ["flock /tmp/candado touch /tmp/fuera", "bash /tmp/ordenes.sh"];
+  const { job } = setup([lines.map((line, i) => ({ ...execute(`t${i}`, line), onDeny: "continue" })), [{ say: "Noted." }]]);
+  const broker = run(job);
+  for (const line of lines) {
+    const [asked] = await waitFor(() => pendingRequests(job.dir).length && pendingRequests(job.dir), { what: line });
+    assert.equal(asked.command, line);
+    writeDecision(job.dir, asked.n, { decision: "deny", reason: "not in the brief", by: "claude" });
+    await waitFor(() => !pendingRequests(job.dir).some((p) => p.n === asked.n), { what: "the answer" });
+  }
+  await waitFor(() => status(job) === "idle", { what: "idle" });
+  writeControl(job.dir, "close");
+  await broker;
+  const report = readJson(path.join(job.dir, "report.json"));
+  assert.deepEqual(report.permissions.map((p) => [p.title, p.action, p.by]), lines.map((l) => [l, "deny", "claude"]));
+
+  const ro = setup([lines.map((line, i) => ({ ...execute(`t${i}`, line), onDeny: "continue" })), [{ say: "Noted." }]], { job: { approve: "read-only" } });
+  const roBroker = run(ro.job);
+  await waitFor(() => status(ro.job) === "idle", { what: "idle" });
+  writeControl(ro.job.dir, "close");
+  await roBroker;
+  const roReport = readJson(path.join(ro.job.dir, "report.json"));
+  assert.deepEqual(roReport.permissions.map((p) => [p.title, p.action, p.by]), lines.map((l) => [l, "deny", "policy"]));
+});

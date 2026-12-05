@@ -175,10 +175,12 @@ una (escritas enteras: las abreviaturas de GNU, como `--ou=`, no valen) y con va
 (sin archivo de salida), `cut`, `tr`, `diff` y `cmp` (dos archivos), `sha*sum`/`md5sum` (sin `-c`),
 y `git` con `--no-pager` y `status`, `diff`, `log`, `show`, `blame`, `ls-files`, `rev-parse`,
 `grep` (sin `--no-index` ni `-O`), `branch` (listar), `describe`, `merge-base`, `rev-list`,
-`remote [-v]`, `tag [-l patrón]` y `stash list` (los formatos sin `%G`, que llama a gpg). `diff`,
-`show`, `log` con diferencias (`-p`, `--stat`, `-S`, `--follow`…) y `blame` solo pasan con
-`--no-ext-diff --no-textconv`: sin ellas, git puede lanzar un diff externo o un filtro `textconv` de
-su configuración, que un `.gitattributes` del proyecto activa. Además,
+`remote [-v]`, `tag [-l patrón]` y `stash list` (los formatos sin `%G`, que llama a gpg, y sin
+nombres de la configuración: `--pretty=<alias>` puede esconder un `%G`). `diff`, `show`, `log` con
+diferencias (`-p`, `--stat`, `-S`, `--follow`…) y `blame` solo pasan con `--no-ext-diff
+--no-textconv`: sin ellas, git puede lanzar un diff externo o un filtro `textconv` de su
+configuración, que un `.gitattributes` del proyecto activa. Las opciones se leen una vez, como lo
+hace git: en `git log -S --no-textconv`, `--no-textconv` es lo que busca `-S`, no una opción. Además,
 la orden se ve entera y se ejecuta tal cual: llamada por su nombre o desde las carpetas del sistema,
 sin envoltorios (`env`, `timeout`, `command`, `bash -c`…), sin asignaciones, sin variables (salvo
 `$HOME`), sin comodines, llaves ni `~usuario`, sin `$(…)`, backticks, `eval` ni comillas `$'…'` o
@@ -186,6 +188,23 @@ sin envoltorios (`env`, `timeout`, `command`, `bash -c`…), sin asignaciones, s
 `node --version`, va a Claude: `agy` lee y busca con sus propias herramientas, que no son órdenes.
 Una petición `execute` que no trae la orden no se juzga por su título: va a Claude, y también una
 orden que cambia entre el anuncio de `agy` y su petición de permiso.
+
+**El entorno de git.** Aun con la orden bien escrita, git puede lanzar programas de su
+configuración: un hook de `core.fsmonitor` en `git status`, el paginador si hay un terminal, gpg
+para mostrar firmas (`log.showSignature`, o un `format.pretty` con `%G`), el hook
+`post-index-change` cuando refresca el índice (`git diff` lo hace aunque se le pida no bloquearlo) y
+los filtros `clean` que un `.gitattributes` activa (`git status`, `git diff`, `git blame`). El
+broker arranca `agy` con un entorno que los apaga, y todas las órdenes de `agy` lo heredan
+(`scripts/lib/git-env.mjs`): `core.fsmonitor=false`, `core.pager=cat`, `log.showSignature=false` y
+`format.pretty=medium` como `GIT_CONFIG_COUNT` (gana a todos los archivos de configuración), y
+`GIT_PAGER=cat`, `PAGER=cat` y `GIT_OPTIONAL_LOCKS=0` (`git status` no reescribe el índice). En
+`read-only` además `core.hooksPath=/dev/null` (ningún hook) y `GIT_ATTR_SOURCE` con el árbol vacío
+(el `.gitattributes` del proyecto no activa filtros ni drivers; git 2.40 o posterior). En los otros
+modos los hooks y los filtros siguen: `agy` puede hacer commits, y un commit necesita los del
+proyecto (git-lfs, finales de línea). Una orden que quita ese entorno (`env -u`, `env -i`,
+`exec -c`, `unset`) nunca pasa sola. Lo que queda: `git diff` sigue refrescando los datos de
+`stat` del índice (no su contenido), y en `commands` y `all` los filtros `clean` de la
+configuración (git-lfs) corren en `git status` y `git diff` como en cualquier `git status`.
 
 El broker elige siempre `allow_once`, nunca `allow_always`, para no grabar reglas permanentes en la
 configuración de `agy`. Cuando una acción se niega, `agy` cierra su turno actual y el broker le
