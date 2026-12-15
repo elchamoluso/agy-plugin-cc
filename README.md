@@ -246,8 +246,10 @@ lectura; cualquier otra orden o edición se niega automáticamente sin molestar 
   un hook `PreToolUse` no ve: el diff de una revisión y el texto de una pregunta van a `agy` dentro del prompt, sin
   pasar por ninguna herramienta. Con el archivo puesto (aunque sea un enlace roto), falla cerrado: un JSON roto, una
   orden que no es absoluta, que no arranca o que tarda más de 30 s (entonces se mata con `SIGKILL`) lo paran todo, y
-  `/agy:setup` lo marca. Sin el archivo, nada cambia. El kit `agentes-global` lo usa para las carpetas con las que
-  `agy` no puede trabajar en una máquina (RGPD).
+  `/agy:setup` lo marca. Sin el archivo, nada cambia. El kit [harness-jump](https://github.com/elchamoluso/harness-jump)
+  lo usa para las carpetas con las que `agy` no puede trabajar en una máquina (RGPD). Cómo entra `agy` en el kit, con
+  este plugin o sin él, lo cuenta su sección
+  [«Un harness, tres agentes»](https://github.com/elchamoluso/harness-jump/blob/main/README.es.md#un-harness-tres-agentes).
 - **Sin `/proc` (macOS)**: el plugin comprueba que un PID sigue siendo su broker o su `agy` con `ps`, así que un PID
   reutilizado no cuenta como vivo.
 - **Limpieza al cerrar sesión (`SessionEnd`)**: el hook `SessionEnd` del plugin detiene
